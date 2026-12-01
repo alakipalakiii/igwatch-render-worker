@@ -1305,6 +1305,69 @@ function startIgRunner() {
   tick();
 }
 
+// --- poster extraction: ONE frame from an existing file (no render) ----------
+//
+// Posts archived with sendDocument never carry a Telegram video.thumbnail, so
+// the poster must be produced locally. This is NOT a render: it fetches the
+// existing archived/final file, grabs a single frame with ffmpeg, and uploads
+// that frame as a photo. Cost is one small download + one ffmpeg frame.
+async function processPoster(job) {
+  const { postId, fileId, token } = job;
+  const tmp = OS.tmpdir();
+  const src = PATH.join(tmp, `poster_src_${postId}.mp4`);
+  const out = PATH.join(tmp, `poster_${postId}.jpg`);
+  try {
+    console.log(`[poster] ${postId}: downloading source…`);
+    await downloadSource(fileId, src, 'poster_' + postId);
+    // -frames:v 1, at 1s (past any black lead-in), scaled to a poster width.
+    await new Promise((resolve, reject) => {
+      const args = ['-v', 'error', '-y', '-ss', '1', '-i', src,
+        '-frames:v', '1', '-vf', 'scale=540:-2', '-q:v', '4', out];
+      const child = CP.spawn(ffmpegPath(), args, { stdio: 'pipe' });
+      let err = '';
+      child.stderr.on('data', (d) => { err += d; });
+      child.on('error', reject);
+      child.on('close', (code) => code === 0 ? resolve() : reject(new Error(`poster ffmpeg exit ${code}: ${err.slice(0, 200)}`)));
+    });
+    const bytes = FS.readFileSync(out);
+    if (bytes.length < 1000) throw new Error(`poster too small (${bytes.length} B)`);
+    // Claim the send slot right before the ONLY send. A lost lease or a post
+    // already filled elsewhere aborts here — no second photo.
+    const begin = await ffm('posterBegin', { postId, token });
+    if (!begin || begin.ok === false) {
+      console.log(`[poster] ${postId}: send skipped (${begin && begin.reason || 'no-slot'})`);
+      return;
+    }
+    // PRIVATE ARCHIVE ONLY. The extracted poster must never land in the owner's
+    // chat or any public channel; require ARCHIVE_CHAT explicitly.
+    const chat = ARCHIVE_CHAT;
+    if (!chat) throw new Error('ARCHIVE_CHAT required for poster archive');
+    const form = new FormData();
+    form.append('chat_id', String(chat));
+    form.append('photo', new Blob([bytes], { type: 'image/jpeg' }), `poster_${postId}.jpg`);
+    form.append('disable_notification', 'true');
+    const res = await fetch('https://api.telegram.org/bot' + BOT_TOKEN + '/sendPhoto', {
+      method: 'POST', body: form, signal: AbortSignal.timeout(BOT_API_TIMEOUT_MS),
+    });
+    const raw = await safeText(res, 'poster.sendPhoto');
+    let out1; try { out1 = JSON.parse(raw); } catch { out1 = { ok: false, description: 'HTTP ' + res.status }; }
+    if (!out1.ok) throw new Error('sendPhoto: ' + (out1.description || 'unknown'));
+    const photos = out1.result.photo || [];
+    const thumbFileId = (photos[photos.length - 1] || {}).file_id;
+    if (!thumbFileId) throw new Error('sendPhoto returned no file_id');
+    // The extracted image lives ONLY in the PRIVATE ARCHIVE chat above — never
+    // the owner chat, never a public channel.
+    await ffm('posterComplete', { postId, thumbFileId });
+    console.log(`[poster] ${postId}: saved file_id, msg ${out1.result.message_id}, ${bytes.length} B`);
+  } catch (e) {
+    console.error(`[poster] ${postId} failed: ${e.message}`);
+    try { await ffm('posterFail', { postId, error: String(e.message || e).slice(0, 200) }); } catch {}
+  } finally {
+    try { FS.existsSync(src) && FS.unlinkSync(src); } catch {}
+    try { FS.existsSync(out) && FS.unlinkSync(out); } catch {}
+  }
+}
+
 // --- main loop: claim → process → wait a beat → repeat -----------------------
 // Idle pacing: exponential backoff IDLE_BACKOFF_S (30→300s), reset on a
 // successful claim. No idle heartbeats (see the backoff block above).
@@ -1346,6 +1409,11 @@ async function main() {
   // first download (heartbeats / recovery keep working) and only claims a job
   // once an ffmpeg binary is actually runnable.
   startFfmpegBootstrap();
+  // Boot-time poster-queue repair: a 'sending' item left by a crashed instance
+  // must be parked as failed for the owner, never auto-resent (a resend would
+  // duplicate the photo). Best-effort; a failure here never blocks renders.
+  ffm('posterRecover', {}).then((r) => { if (r && r.recovered) console.log(`[poster] recovered ${r.recovered} stuck send(s) → failed`); })
+    .catch((e) => console.warn('[poster] recover skipped:', e.message));
   // IG publish loop as a co-process. The FadeHost runtime starts only this
   // Node entrypoint, and `python3 fadehost_worker/igrunner.py` in a start
   // command would replace the render worker. The FFmpeg path above is
@@ -1386,6 +1454,14 @@ async function main() {
         continue;
       }
       if (!r.job) {
+        // No render job: try a poster job. One frame, cheap — never a render.
+        // Logged on EVERY poll (stdout) so the owner can see the poster queue
+        // is actually being polled, not silently skipped.
+        try {
+          const pj = await ffm('posterClaim', {});
+          console.log(`[poster] claim: ${pj && pj.job ? 'job=' + pj.job.postId : 'none'}`);
+          if (pj && pj.job) { await processPoster(pj.job); continue; }
+        } catch (e) { console.log('[poster] claim error: ' + (e && e.message)); }
         await sleep(idleS * 1000);
         idleS = nextIdleDelay(idleS);
         continue;
