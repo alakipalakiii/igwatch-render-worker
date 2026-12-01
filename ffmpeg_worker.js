@@ -1333,7 +1333,10 @@ async function processPoster(job) {
     if (bytes.length < 1000) throw new Error(`poster too small (${bytes.length} B)`);
     // Claim the send slot right before the ONLY send. A lost lease or a post
     // already filled elsewhere aborts here — no second photo.
-    const begin = await ffm('posterBegin', { postId, token });
+    // `lease` (NOT `token`): ffm() spreads body over its own `token: BEARER`,
+    // so a field named `token` here would replace the worker bearer and every
+    // posterBegin would be rejected as unauthorized.
+    const begin = await ffm('posterBegin', { postId, lease: token });
     if (!begin || begin.ok === false) {
       console.log(`[poster] ${postId}: send skipped (${begin && begin.reason || 'no-slot'})`);
       return;
