@@ -1,0 +1,933 @@
+#!/usr/bin/env python3
+"""igrunner.py — Instagram publisher loop for the FadeHost worker.
+
+Runs on the SAME FadeHost Free app as the Node FFmpeg worker, as an
+independent always-on Python process. Outbound-only: it polls the bot's
+`endpoints/igpublish` module via the Telegram Serverless **manage API**
+(the only reliable ingress from FadeHost — same mechanism the FFmpeg
+worker already uses, see ffmpeg_worker.js ffmViaManage), then:
+
+  1. pulls the due list (auto / scheduled posts, gated by the durable
+     publish-intent dedupe in the bot DB),
+  2. claims the intent (bot-side, UNIQUE per post — the duplicate guard),
+  3. downloads the edited media (Bot API getFile, shared BOT_TOKEN),
+  4. runs the gated `ig_publisher` Reel upload (instagrapi, session jar),
+  5. reports the outcome back (confirmed → permalink on the post row;
+     publish_unknown → PARKS, never auto-retried).
+
+Persistence on FadeHost (3GB /data, survives the ~6-min redeploy wipes):
+  - the encrypted session jar lives at /data/igwatch/ig_session.enc —
+    transferred ONCE by the owner's connection UI (never a plaintext
+    password or cookie crosses to this host);
+  - $IG_SESSION_KEY (32-byte hex) is a FadeHost env var, never in the repo;
+  - the python venv with instagrapi + cryptography lives at /data/igvenv
+    (created on first boot, reused across redeploys).
+
+Gates (all must hold before a real create_* fires):
+  1. IG master switch on (bot setting — explicit owner confirmation)
+  2. session jar present + read-only probe clean (no checkpoint)
+  3. intent claimed — a confirmed / publish_unknown / checkpoint intent is
+     NEVER re-run
+  4. media pre-check (size / codec / duration ≤ 90 s for Reel)
+
+On checkpoint: STOP and park every due intent as `checkpoint`. The owner
+refreshes the jar locally; this loop never attempts to solve a challenge.
+
+Env (FadeHost app UI, NEVER in source or logs):
+  TG_APP_ID, TG_MGR_BASE, TG_MGR_TOKEN, BOT_TOKEN   (shared with the FFmpeg worker)
+  IG_TOKEN        the bot's settings.ig_token value — falls back to FHM_TOKEN
+                  (same host, same trust boundary) so no extra config is needed
+                  unless the owner rotates a dedicated one
+  IG_SESSION_JAR  e.g. /data/igwatch/ig_session.enc
+  IG_SESSION_KEY  32-byte hex
+  IG_USERNAME     sanity-check only
+  IG_LOOP_S       poll interval, default 120
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import posixpath
+import re
+import signal
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+log = logging.getLogger("igwatch.igrunner")
+
+# --- ingress (manage API, same as the FFmpeg worker) ---------------------
+TG_APP_ID = os.environ.get("TG_APP_ID", "")
+MGR_BASE = (os.environ.get("TG_MGR_BASE") or f"https://cloud.telegram.org/app{TG_APP_ID}").rstrip("/")
+MGR_TOKEN = os.environ.get("TG_MGR_TOKEN", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+IG_TOKEN = os.environ.get("IG_TOKEN", "") or os.environ.get("FHM_TOKEN", "")
+JAR = os.environ.get("IG_SESSION_JAR", "/data/igwatch/ig_session.enc")
+KEY = os.environ.get("IG_SESSION_KEY", "")
+LOOP_S = int(os.environ.get("IG_LOOP_S", "120"))
+
+def ensure_session_key() -> str:
+    """Return the jar encryption key, creating it on first boot if the env var
+    is unset. The key file lives next to the jar under /data (persists across
+    redeploys, never in the repo, and never logged — not even a fragment of
+    it, which would still be key material in a host log."""
+    global KEY
+    if KEY:
+        return KEY
+    key_file = Path(JAR).parent / "ig_session.key"
+    try:
+        if key_file.exists():
+            KEY = key_file.read_text().strip()
+        else:
+            key_file.parent.mkdir(parents=True, exist_ok=True)
+            import secrets
+            KEY = secrets.token_hex(32)
+            key_file.write_text(KEY)
+            os.chmod(key_file, 0o600)
+            log.info("[key] generated session key at %s (32 bytes)", key_file)
+    except Exception as e:
+        log.error("[key] could not prepare session key: %s", str(e)[:150])
+        return ""
+    os.environ["IG_SESSION_KEY"] = KEY
+    return KEY
+
+_HERE = Path(__file__).resolve().parent
+_IGPUB = _HERE / "ig_publisher"
+
+# --- manage/run helper (mirrors ffmpeg_worker.js ffmViaManage) -----------
+_sources_cache: dict | None = None
+_cred_pub_ok = False
+_closure_logged = False
+
+def _mgr_sources(refresh: bool = False) -> dict:
+    """Fetch the bot's canonical module sources via manage/get once, cache
+    them in memory (and /data across redeploys). `sources` must include
+    every transitive import of the module being run — an empty list makes
+    the platform look up a cached module that is not stored there."""
+    global _sources_cache
+    # v2: the cached file from before this fix holds a stale hand-picked subset;
+    # a new name invalidates it on redeploy without any migration code.
+    cache_file = Path("/data/igwatch/mgr_sources_v2.json") if Path("/data").exists() else _HERE / ".mgr_sources_v2.json"
+    if not refresh and _sources_cache is None and cache_file.exists():
+        try:
+            _sources_cache = json.loads(cache_file.read_text())
+            if _sources_cache:
+                return _sources_cache
+        except Exception:
+            pass
+    req = urllib.request.Request(
+        f"{MGR_BASE}/manage/get",
+        headers={"authorization": f"Bearer {MGR_TOKEN}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        env = json.loads(r.read().decode() or "{}")
+    mods = (env.get("result") or {}).get("canonical_modules") or {}
+    # Send the WHOLE canonical set. The platform resolves a module's imports
+    # from `sources` by name, so a missing one is MODULE_NOT_FOUND — and the
+    # closure is not stable across bot deploys (a new lib/* import broke the
+    # hand-picked list twice). The set is ~350K of source, fetched once.
+    if isinstance(mods, dict):
+        _sources_cache = mods
+    else:
+        _sources_cache = {m.get("name"): m for m in mods if isinstance(m, dict)}
+    if _sources_cache:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            cache_file.write_text(json.dumps(_sources_cache))
+        except Exception:
+            pass
+    return _sources_cache
+
+_IMPORT_RE = re.compile(r"""from\s+['"](\.[^'"]+)['"]""")
+# Explicit ceiling on the per-request payload. The whole canonical set was
+# ~366 KB and spent the Free plan's 1 GB daily traffic cap on its own; this
+# bound means a closure that somehow grew back to that size is a loud error
+# instead of a silent drain. Measured closures are ~68 KB (igpublish).
+MAX_SOURCES_BYTES = 160_000
+
+
+def _closure(module: str) -> dict:
+    """The module's transitive closure over relative imports, taken from the
+    canonical set. The whole set (~366 KB of JSON) was posted on EVERY
+    manage/run: 1440 calls a day (status + due, every 120 s) = ~528 MB/day,
+    which is the FadeHost Free 1 GB daily traffic cap. Sending only what the
+    module imports cuts each call to ~68 KB without changing what the platform
+    resolves.
+
+    Fails CLOSED, never open: an unknown module or an import the canonical set
+    does not carry raises with the name, rather than shipping the whole set —
+    a wrong 366 KB request costs a day of the app's allowance, and a
+    MODULE_NOT_FOUND is a far cheaper and clearer failure."""
+    allmods = _mgr_sources()
+    if module not in allmods:
+        raise RuntimeError(
+            f"[mgr] {module} is not in the canonical set ({len(allmods)} modules) "
+            f"— refusing to send the whole set as `sources`")
+    seen: set[str] = set()
+    stack = [module]
+    while stack:
+        m = stack.pop()
+        if m in seen or m not in allmods:
+            continue
+        seen.add(m)
+        for rel in _IMPORT_RE.findall(allmods[m] or ""):
+            dep = posixpath.normpath(posixpath.join(posixpath.dirname(m), rel))
+            if dep.endswith(".js"):
+                dep = dep[:-3]
+            if dep in allmods:
+                stack.append(dep)
+            else:
+                log.warning("[mgr] %s imports %s — not in the canonical set; "
+                            "the platform will report MODULE_NOT_FOUND", m, dep)
+    got = {k: allmods[k] for k in seen}
+    n = len(json.dumps(got).encode())
+    if n > MAX_SOURCES_BYTES:
+        raise RuntimeError(
+            f"[mgr] closure of {module} is {n} B (max {MAX_SOURCES_BYTES}) — "
+            f"{len(got)} modules; refusing to send it")
+    if not _closure_logged:
+        log.info("[mgr] sources payload: %d/%d modules, %d B (whole set %d B)",
+                 len(got), len(allmods), n, len(json.dumps(allmods).encode()))
+        globals()["_closure_logged"] = True
+    return got
+
+
+def mgr_run(module: str, args: dict) -> dict:
+    """POST manage/run. `sources` is the module's transitive closure."""
+    for attempt in (0, 1):
+        try:
+            return _mgr_post(module, args)
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode()[:300]
+            except Exception:
+                pass
+            # The /data cache holds a snapshot of the bot's module sources. A
+            # bot deploy between our boots makes that snapshot stale (observed:
+            # a settings.js change left every call UNAUTHORIZED). One refresh
+            # per process fixes it; a second failure is a real error.
+            if attempt or e.code != 400:
+                raise RuntimeError(f"{module}: HTTP {e.code} {body or e.reason}") from e
+            log.warning("[mgr] %s: HTTP %s %s — refreshing module sources",
+                        module, e.code, body[:160])
+            _mgr_sources(refresh=True)
+
+def _mgr_post(module: str, args: dict) -> dict:
+    req = urllib.request.Request(
+        f"{MGR_BASE}/manage/run",
+        data=json.dumps({
+            "module": module,
+            "sources": _closure(module),
+            "args": args,
+            "ctx": {},
+        }).encode(),
+        headers={"content-type": "application/json",
+                 "authorization": f"Bearer {MGR_TOKEN}"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=300) as r:
+        env = json.loads(r.read().decode() or "{}")
+    if not env.get("ok"):
+        raise RuntimeError(f"manage/run {module}: {env.get('description')}")
+    return (env.get("result") or {}).get("result") or {}
+
+def igpublish(action: str, **body) -> dict:
+    return mgr_run("endpoints/igpublish", {"token": IG_TOKEN, "action": action, **body})
+
+# --- dependency bootstrap (/data venv, resume-safe) ----------------------
+def ensure_deps(depth: int = 0) -> None:
+    """Create /data/igvenv + pip install on first boot; reuse afterwards.
+    FadeHost wipes the app dir on every redeploy but NOT /data. The venv
+    is the persistent storage home for the python side of the publisher —
+    nothing else needs to survive across redeploys (the session jar at
+    /data/igwatch/ig_session.enc is the only credential file, transferred
+    once by the owner)."""
+    venv = Path(os.environ.get("IG_VENV", "/data/igvenv"))
+    reqs = _IGPUB / "requirements.txt"
+    # The marker holds the requirements hash, not a timestamp: a changed pin
+    # (e.g. the instagrapi app-version floor) must reach /data, which survives
+    # redeploys and would otherwise keep the old install forever.
+    want = hashlib.sha256(reqs.read_bytes()).hexdigest()[:16]
+    marker = venv / ".deps-ready"
+    if not marker.exists() or marker.read_text().strip() != want:
+        import subprocess
+        venv.mkdir(parents=True, exist_ok=True)
+        py = venv / "bin" / "python3"
+        if not py.exists():
+            subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+        subprocess.run([str(py), "-m", "pip", "install", "-q", "--upgrade",
+                        "-r", str(reqs)], check=False)
+        marker.write_text(want)
+        log.info("[deps] venv installed at %s (%s)", venv, want)
+    # Put the venv's site-packages on the path. This process runs on the system
+    # python3, so the packages are imported from here, not by a subprocess.
+    # Nothing is trusted from the marker: if the import still fails, retry once
+    # after an install.
+    if _add_venv_site(venv):
+        return
+    if depth >= 1:
+        raise RuntimeError("[deps] venv still broken after reinstall — "
+                           "check /data/igvenv and requirements.txt")
+    marker.unlink(missing_ok=True)
+    log.warning("[deps] venv incomplete — reinstalling once")
+    return ensure_deps(depth + 1)
+
+def _add_venv_site(venv: Path) -> bool:
+    import glob
+    import site
+    dirs = glob.glob(str(venv / "lib" / "python*" / "site-packages"))
+    for d in dirs:
+        if d not in sys.path:
+            site.addsitedir(d)
+    try:
+        import cryptography  # noqa: F401
+        import instagrapi  # noqa: F401
+        return True
+    except Exception as e:
+        log.warning("[deps] import check failed: %s", str(e)[:120])
+        return False
+
+# --- Bot API helpers (shared BOT_TOKEN, same secret the FFmpeg worker uses)
+def _bot(method: str, params: dict) -> dict:
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+        data=json.dumps(params).encode(),
+        headers={"content-type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read().decode())
+
+def download_media(file_id: str, dest: Path) -> None:
+    """Fetch the rendered MP4 out of the archive channel via Bot API."""
+    meta = _bot("getFile", {"file_id": file_id})["result"]
+    url = meta["file_path"]
+    req = urllib.request.Request(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{url}")
+    with urllib.request.urlopen(req, timeout=600) as r:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(r.read())
+
+# --- session probe (read-only, never bypasses a checkpoint) -------------
+def probe_session() -> dict:
+    if str(_IGPUB) not in sys.path:
+        sys.path.insert(0, str(_IGPUB.parent))
+    from ig_publisher import probe_readonly
+    rep = probe_readonly.run_probe(jar_path=JAR,
+                                   username=os.environ.get("IG_USERNAME") or None)
+    return {
+        "ok": rep.ran and not rep.checkpoint and not rep.error,
+        "checkpoint": rep.checkpoint,
+        "error": rep.error,
+        "username": rep.instagram_username,
+    }
+
+# --- one publish ----------------------------------------------------------
+def publish_one(post: dict, mode: str, as_reel: bool,
+                approval_token: str | None = None) -> dict:
+    """Claim → download → gated Reel upload → report. Never re-runs a post
+    that already has a confirmed / publish_unknown / checkpoint intent —
+    the bot's claimIntent enforces that; we forward the block.
+
+    `approval_token` is the owner's one-shot confirmation for this exact post
+    and file. The bot burns it inside `claim`, so a replayed tick cannot
+    publish twice; a claim refused for a stale token is reported, never forced.
+    """
+    if str(_IGPUB.parent) not in sys.path:
+        sys.path.insert(0, str(_IGPUB.parent))
+    from ig_publisher import publisher as igp
+    from ig_publisher import session_store as ss
+
+    claim = igpublish("claim", postId=post["id"], mode=mode, asReel=as_reel,
+                      approvalToken=approval_token)
+    if not claim.get("ok"):
+        log.info("[claim] blocked post %s: %s", post["id"], claim.get("reason"))
+        return {"ok": False, "reason": claim.get("reason")}
+    intent = claim["intent"]
+    log.info("[claim] intent #%s for post %s (%s, mode=%s)",
+             intent["id"], post["id"], post.get("shortcode"), mode)
+
+    tmp = Path(tempfile.mkdtemp(prefix="igpub_",
+                                dir=os.environ.get("IG_TEMP_DIR", "/data/igwatch/tmp")))
+    f = tmp / f"post_{post['id']}.mp4"
+    try:
+        download_media(post["transformedFileId"], f)
+    except Exception as e:
+        igpublish("report", intentId=intent["id"], state="failed",
+                  error=f"download: {str(e)[:200]}")
+        return {"ok": False, "reason": str(e)[:200]}
+
+    # Validate the bytes we actually hold BEFORE the gated create call, and log
+    # what Instagram will do with this ratio. Adds one ffprobe on a path that
+    # is already downloading a whole Reel; the alternative is discovering a
+    # rejected aspect only after a create call has been fired.
+    try:
+        from ig_publisher.media_pre import pre_check, aspect_note
+        chk = pre_check(str(f), as_reel=as_reel)
+        if not chk.ok:
+            igpublish("report", intentId=intent["id"], state="failed",
+                      error=f"media_rejected: {chk.reason} — {chk.detail}"[:200])
+            log.warning("[media] post %s rejected: %s — %s",
+                        post.get("shortcode"), chk.reason, chk.detail)
+            return {"ok": False, "reason": f"media_rejected: {chk.reason}"}
+        log.info("[media] post %s: %s / %s s / %s — %s",
+                 post.get("shortcode"), f"{chk.width}x{chk.height}",
+                 chk.duration_s, chk.codec_v, aspect_note(chk.width, chk.height))
+    except Exception as e:
+        log.warning("[media] pre-check error on post %s: %s",
+                    post.get("shortcode"), str(e)[:150])
+
+    try:
+        cl = ss.load_session(JAR, username=os.environ.get("IG_USERNAME") or None)
+        # $IG_MASTER_SWITCH is the automation switch and stays off. A manual
+        # Reel carries its own single-post approval, which the bot has already
+        # verified and burned in `claim` above — so this one publish is
+        # authorized explicitly, without touching the switch.
+        pub = igp.DirectInstagramPublisher(
+            cl, master_switch=True if approval_token else None)
+        allowed, why = pub.can_publish()
+        if not allowed:
+            igpublish("report", intentId=intent["id"], state="failed",
+                      error=f"gate: {why}")
+            return {"ok": False, "reason": f"gate: {why}"}
+        out = pub.publish_video(str(f), caption=intent.get("caption") or "",
+                                as_reel=as_reel)
+    except igp.CheckpointRequired as e:
+        igpublish("report", intentId=intent["id"], state="checkpoint",
+                  error=str(e)[:200])
+        return {"ok": False, "checkpoint": True, "reason": str(e)[:200]}
+    finally:
+        # Free the temp bytes; the intent + history are the durable record.
+        try:
+            f.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if out.confirmed:
+        permalink = f"https://www.instagram.com/reel/{out.media_id}/"
+        igpublish("report", intentId=intent["id"], state="confirmed",
+                  mediaId=out.media_id, permalink=permalink)
+        log.info("[publish] CONFIRMED post %s → %s",
+                 post.get("shortcode"), permalink)
+        return {"ok": True, "state": "confirmed",
+                "media_id": out.media_id, "permalink": permalink}
+    if out.ambiguous:
+        igpublish("report", intentId=intent["id"], state="publish_unknown",
+                  error=out.error[:200])
+        log.warning("[publish] UNKNOWN post %s: %s (parks, no auto-retry)",
+                    post.get("shortcode"), out.error[:200])
+        return {"ok": False, "unknown": True, "reason": out.error[:200]}
+    igpublish("report", intentId=intent["id"], state="failed",
+              error=out.error[:200])
+    return {"ok": False, "reason": out.error[:200]}
+
+# --- the loop --------------------------------------------------------------
+def one_tick() -> int:
+    """One poll: gate on master switch, probe the session, run each due post.
+    Returns the number of confirmed publishes this tick."""
+    st = igpublish("status")
+    if not st.get("ok"):
+        log.warning("[tick] status call failed: %s", st)
+        return 0
+    # The bot's settings row is the only copy of our PUBLIC key. Publish it at
+    # boot and re-publish on the first tick that finds it missing (a settings
+    # reset, or a boot-time call that raced the endpoint deploy).
+    if not _cred_pub_ok:
+        try:
+            ensure_cred_keypair()
+        except Exception as e:
+            log.warning("[tick] keypair republish error: %s", str(e)[:150])
+    # Consume any Mini App credential handoff (works with the master switch off).
+    try:
+        consume_pending_credentials()
+    except Exception as e:
+        log.warning("[tick] credential consume error: %s", str(e)[:200])
+    # Handle a requested read-only probe.
+    if st.get("probeRequested"):
+        p = probe_session()
+        # The sanitized result only — a username and two flags. No cookie,
+        # no session id. Without this line a clean probe is invisible on the
+        # host, which is how a silent AttributeError went unnoticed before.
+        log.info("[probe] read-only: ok=%s checkpoint=%s user=%s %s",
+                 p["ok"], p["checkpoint"], p.get("username") or "-",
+                 (p.get("error") or "")[:120])
+        igpublish("probe_done", ok=p["ok"], checkpoint=p["checkpoint"],
+                  username=p.get("username"), detail=p.get("error") or "")
+    if not st.get("master"):
+        # Automation is off — but a one-shot owner approval is a different
+        # authorization. `due` returns only what the bot has already gated, so
+        # with the master off we take exactly the entries carrying an approval
+        # token and nothing else. Never flip the switch from here.
+        due = igpublish("due")
+        one = [d for d in (due.get("due") or []) if d.get("approvalToken")]
+        if not one:
+            return 0
+        log.info("[tick] master off — %d one-shot approval(s)", len(one))
+        return _run_due(one)
+    due = igpublish("due")
+    if not due.get("due"):
+        return 0   # nothing due (auto off or no scheduled time reached)
+    return _run_due(due["due"])
+
+
+def _run_due(due: list) -> int:
+    """Probe the session, then publish each gated entry. Shared by the normal
+    (master on) path and the one-shot (master off) path."""
+    probe = probe_session()
+    if probe.get("checkpoint"):
+        log.error("[tick] session checkpoint pending — STOP; owner must "
+                  "refresh the jar. %s", probe.get("error", ""))
+        for d in due:
+            try:
+                c = igpublish("claim", postId=d["postId"], mode=d.get("mode", "auto"),
+                              asReel=d.get("asReel", True))
+                if c.get("ok"):
+                    igpublish("report", intentId=c["intent"]["id"],
+                              state="checkpoint",
+                              error="session checkpoint pending")
+            except Exception as e:
+                log.warning("[tick] checkpoint-park post %s: %s", d["postId"], e)
+        return 0
+    if not probe.get("ok"):
+        log.error("[tick] session probe failed: %s", probe.get("error"))
+        return 0
+    confirmed = 0
+    for d in due:
+        log.info("[tick] publishing due post %s (%s, mode=%s)",
+                 d["postId"], d.get("shortcode"), d.get("mode"))
+        r = publish_one({"id": d["postId"], "shortcode": d.get("shortcode"),
+                         "transformedFileId": d.get("fileId") or d.get("transformedFileId"),
+                         "mediaType": "video"},
+                       mode=d.get("mode", "auto"), as_reel=d.get("asReel", True),
+                       approval_token=d.get("approvalToken"))
+        if r.get("ok"):
+            confirmed += 1
+    return confirmed
+
+# --- credential handoff (Mini App → here) --------------------------------
+CRED_KEY = Path(os.environ.get("IG_CRED_KEY", "/data/igwatch/ig_cred_key.pem"))
+
+
+def ensure_cred_keypair() -> None:
+    """First boot: create the P-256 keypair, persist the PRIVATE half to /data
+    (0600), publish the PUBLIC half to the bot (settings.igCredPubKey) so the
+    Mini App can wrap credentials to us. Re-publishes on every boot (cheap, and
+    self-heals if the bot's settings row was reset). The private key never
+    leaves this host and is never logged."""
+    global _cred_pub_ok
+    if str(_IGPUB.parent) not in sys.path:
+        sys.path.insert(0, str(_IGPUB.parent))
+    import base64
+    from ig_publisher import credgen
+
+    CRED_KEY.parent.mkdir(parents=True, exist_ok=True)
+    if not CRED_KEY.exists():
+        priv_b64, pub_b64 = credgen.generate_keypair()
+        priv_der = base64.urlsafe_b64decode(priv_b64)
+        CRED_KEY.write_bytes(priv_der)
+        try:
+            os.chmod(CRED_KEY, 0o600)
+        except OSError:
+            pass
+        log.info("[cred] generated a new credential keypair at %s", CRED_KEY)
+    else:
+        from cryptography.hazmat.primitives.serialization import load_der_private_key
+        priv_der = CRED_KEY.read_bytes()
+        load_der_private_key(priv_der, None)  # fail loudly if corrupt
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        pub_b64 = credgen._b64e(
+            credgen.load_private(priv_der).public_key()
+            .public_bytes(Encoding.X962, PublicFormat.UncompressedPoint))
+        log.info("[cred] loaded existing credential keypair from %s", CRED_KEY)
+    try:
+        # 65 raw bytes are 88 b64 chars only BEFORE padding: credgen emits
+        # `urlsafe_b64encode`, which appends '=' for a 65-byte input. The
+        # endpoint's shape guard (`[A-Za-z0-9_-]{80,96}`) is right to reject
+        # '='; both decoders here and in the browser accept unpadded base64url,
+        # so strip it at the wire, once.
+        igpublish("set_pubkey", pubKey=pub_b64.rstrip("="))
+        _cred_pub_ok = True
+        log.info("[cred] published public key to the bot (settings.igCredPubKey)")
+    except Exception as e:
+        log.warning("[cred] could not publish public key: %s — will retry each tick", str(e)[:150])
+
+
+# One login at a time, held in memory ONLY (never on disk): the password of a
+# login that is waiting for an owner-visible code lives in this dict and dies
+# with the process. A second handoff while this is set is refused, because two
+# concurrent logins for one account invalidate each other's device identity and
+# re-trigger Instagram's checkpoint.
+_PENDING: dict = {}
+_PENDING_LOCK = threading.Lock()
+# How long a parked challenge waits for the owner's code. Longer than the
+# handoff TTL on purpose: the credential is already consumed, the owner is
+# reading a code off their phone, and a re-submit is NOT required.
+CHALLENGE_WINDOW_S = int(os.environ.get("IG_CHALLENGE_WINDOW_S", "900"))
+
+
+class _ChallengeTimeout(RuntimeError):
+    """Raised by the challenge handler when no code arrived before the window."""
+
+
+def _clear_pending(job_id: str = "") -> None:
+    """Drop the parked login. There is only ever ONE, and its jobId changes
+    when a resume row hands it a code, so the clear is unconditional."""
+    with _PENDING_LOCK:
+        _PENDING.clear()
+
+
+def _settings_path() -> Path:
+    return Path(JAR).parent / "ig_settings.json"
+
+
+def _new_client():
+    """Build a Client that reuses the SAME device identity as last time.
+
+    Instagram binds a challenge to the device that started it, so a retry from
+    fresh uuids looks like a new device and re-triggers the checkpoint.
+    instagrapi's own remedy is "retry with the same saved client settings"; we
+    persist them next to the jar after every successful login. Cookies are
+    dropped on load so the client never believes it is already signed in."""
+    from instagrapi import Client
+    cl = Client()
+    p = _settings_path()
+    if p.exists():
+        try:
+            s = json.loads(p.read_text())
+            s["cookies"] = {}
+            cl.set_settings(s)
+        except Exception as e:
+            log.warning("[cred] could not reuse saved device settings: %s", str(e)[:120])
+    return cl
+
+
+def _save_settings(cl) -> None:
+    """Persist device identity (uuids/device_settings/UA) — never the cookies."""
+    try:
+        p = _settings_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        s = cl.get_settings()
+        s.pop("cookies", None)
+        p.write_text(json.dumps(s))
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+    except Exception as e:
+        log.warning("[cred] could not save device settings: %s", str(e)[:120])
+
+
+def consume_pending_credentials() -> None:
+    """Pull at most one pending Mini App handoff, decrypt it locally, log in,
+    persist the encrypted session jar, report login_done. The bot flips the row
+    pending→consumed atomically, so a replayed call can never re-serve it.
+
+    A handoff carrying `resume:true` is NOT a new login: it is the code for the
+    login already parked in `_PENDING`, so the owner never re-submits the
+    password. See _login_thread for the state machine."""
+    if str(_IGPUB.parent) not in sys.path:
+        sys.path.insert(0, str(_IGPUB.parent))
+    from ig_publisher import credgen
+
+    try:
+        r = igpublish("consume_credential")
+    except Exception as e:
+        log.warning("[cred] consume_credential failed: %s", str(e)[:150])
+        return
+    job = r.get("job")
+    if not job:
+        return
+    job_id = job.get("jobId")
+    log.info("[cred] consumed handoff %s", job_id)
+
+    try:
+        cred = credgen.unwrap_and_decrypt(job, CRED_KEY.read_bytes(), IG_TOKEN)
+    except Exception as e:
+        msg = str(e)[:200]
+        log.error("[cred] decrypt failed for %s: %s", job_id, msg)
+        igpublish("cred_state", jobId=job_id, state="failed", error=msg)
+        igpublish("login_done", ok=False, error=f"decrypt: {msg}")
+        return
+
+    if cred.get("resume"):
+        _resume_login(job_id, cred.get("twoFactorCode") or "")
+        return
+
+    with _PENDING_LOCK:
+        live = _PENDING.get("jobId")
+    if live:
+        log.warning("[cred] refusing %s: login %s is still in flight", job_id, live)
+        igpublish("cred_state", jobId=job_id, state="failed",
+                  error="another login is already in progress")
+        return
+
+    username = cred.get("username") or ""
+    password = cred.get("password") or ""
+    code = cred.get("twoFactorCode") or ""
+    deadline = float(job.get("expiry") or (time.time() + 300))
+    # `box` must BE _PENDING, not a copy: the resume path writes into _PENDING
+    # and the parked login thread reads the same dict.
+    with _PENDING_LOCK:
+        _PENDING.clear()
+        _PENDING.update({"jobId": job_id, "evt": threading.Event(), "code": None})
+        box = _PENDING
+    t = threading.Thread(target=_login_thread, daemon=True,
+                         args=(job_id, username, password, code, box, deadline))
+    box["thread"] = t
+    t.start()
+    # The loop must stay responsive (a challenge parks this thread for up to the
+    # job window) but a plain login finishes in well under this grace, so the
+    # common path has already reported by the time one_tick returns.
+    t.join(1.5)
+
+
+def _login_thread(job_id, username, password, code, box, deadline) -> None:
+    ok, err, state = _do_login(username, password, code, box, deadline)
+    # The Mini App reads the NEWEST row. A resume submission created one, so a
+    # terminal state must land there — otherwise the newest row stays at
+    # "waiting for a code" forever and the form never comes back.
+    report_id = box.get("reportJobId") or job_id
+    if ok:
+        igpublish("login_done", ok=True, username=username)
+        log.info("[cred] login OK for @%s — jar written", username)
+        _clear_pending(job_id)
+        return
+    if state == "2fa":
+        # Own window again: the handoff TTL is nearly spent by now, and a 2FA
+        # code the owner cannot type in time is the same bug as before.
+        with _PENDING_LOCK:
+            _PENDING.update(kind="2fa", username=username,
+                            password=password,
+                            deadline=time.time() + CHALLENGE_WINDOW_S)
+        igpublish("cred_state", jobId=report_id, state="2fa")
+        log.info("[cred] @%s needs a 2FA code from the Mini App", username)
+        return
+    if state == "challenge_timeout":
+        igpublish("cred_state", jobId=report_id, state="expired")
+        igpublish("login_done", ok=False, username=username, error=state)
+        log.error("[cred] challenge for @%s expired without a code", username)
+        _clear_pending(job_id)
+        return
+    if state == "challenge_failed":
+        # A code arrived and Instagram refused it. Not a password problem, so
+        # it must not surface as one.
+        igpublish("cred_state", jobId=report_id, state="challenge_failed", error=err)
+        igpublish("login_done", ok=False, username=username, error=err)
+        log.error("[cred] challenge rejected for @%s", username)
+        _clear_pending(job_id)
+        return
+    igpublish("cred_state", jobId=report_id, state="failed", error=err)
+    igpublish("login_done", ok=False, username=username, error=err)
+    log.error("[cred] login FAILED @%s: %s", username, err)
+    _clear_pending(job_id)
+
+
+def _resume_login(job_id: str, code: str) -> None:
+    """Feed the owner's code to the parked login — no password re-submission."""
+    with _PENDING_LOCK:
+        kind = _PENDING.get("kind")
+        username = _PENDING.get("username")
+        password = _PENDING.get("password")
+        deadline = float(_PENDING.get("deadline") or 0)
+        # The SAME dict, not a copy: the parked login thread is waiting on
+        # box["evt"] and reads box["code"] when it wakes.
+        box = _PENDING
+    if not code:
+        igpublish("cred_state", jobId=job_id, state="failed", error="empty code")
+        return
+    if not kind:
+        igpublish("cred_state", jobId=job_id, state="failed",
+                  error="no login is waiting for a code")
+        igpublish("login_done", ok=False, error="no login is waiting for a code")
+        return
+    if time.time() >= deadline:
+        igpublish("cred_state", jobId=job_id, state="expired")
+        igpublish("login_done", ok=False, username=username, error="challenge window closed")
+        _clear_pending(_PENDING.get("jobId") or job_id)
+        return
+    if kind == "2fa":
+        # TwoFactorRequired aborts inside login(): resume is a fresh attempt
+        # that carries the code, reusing the parked password.
+        with _PENDING_LOCK:
+            _PENDING.clear()
+            _PENDING.update({"jobId": job_id, "evt": threading.Event(), "code": None})
+            newbox = _PENDING
+        deadline = time.time() + CHALLENGE_WINDOW_S
+        t = threading.Thread(target=_login_thread, daemon=True,
+                             args=(job_id, username, password, code, newbox, deadline))
+        newbox["thread"] = t
+        t.start()
+        t.join(1.5)
+        return
+    # Challenge: the same client is still blocked inside login(), waiting on
+    # this event — hand it the code and it continues where it stopped. The
+    # resume row itself is 'consumed', so mirror the wait state onto it or the
+    # Mini App would fall back to the password form while a code is pending.
+    try:
+        igpublish("cred_state", jobId=job_id, state=box.get("state") or "challenge_email")
+    except Exception as e:
+        log.warning("[cred] could not mirror challenge state: %s", str(e)[:120])
+    # Terminal reports from the parked thread must land on THIS newest row.
+    box["reportJobId"] = job_id
+    box["code"] = code
+    evt = box.get("evt")
+    if evt is not None:
+        evt.set()
+
+
+def _silence_instagrapi_code_print() -> None:
+    """instagrapi's challenge resolver does
+    `print(f'Code entered "{code}" for {username} ...')` (mixins/challenge.py:60).
+    That is the owner's real 2FA/challenge code going to the host's stdout.
+    Shadowing the module-global `print` is the smallest way to redact it
+    without forking the library."""
+    try:
+        import instagrapi.mixins.challenge as _ch
+        _ch.print = lambda *a, **k: None
+    except Exception:
+        pass
+
+
+def _do_login(username, password, code="", box=None, deadline=None):
+    """ONE instagrapi login attempt. Returns (ok, error, state).
+
+    state: '' on success; '2fa'; 'challenge_timeout'; 'failed' otherwise. The
+    challenge is NEVER auto-resolved with input(): there is no stdin on
+    FadeHost, and instagrapi's default handler raised exactly that ("Challenge
+    code input is unavailable"), which reached the owner as a generic failure.
+    With a `box`, the handler instead BLOCKS for the owner's code (fed by the
+    `resume` handoff) until `deadline`, then gives up.
+
+    Never raises, never logs the password, the code or the cookie values."""
+    if str(_IGPUB.parent) not in sys.path:
+        sys.path.insert(0, str(_IGPUB.parent))
+    from ig_publisher import session_store as ss
+    try:
+        from instagrapi import Client  # noqa: F401
+    except ImportError as e:
+        return False, f"instagrapi missing: {str(e)[:120]}", "failed"
+    _silence_instagrapi_code_print()
+
+    asked = {"choice": ""}
+
+    def _handler(user, ch):
+        asked["choice"] = getattr(ch, "name", str(ch))
+        if box is not None and not box.get("kind"):
+            # The 5-minute handoff TTL has already done its job (the credential
+            # is consumed); the owner needs a real window to read the code off
+            # their phone, so the challenge gets its own, longer deadline.
+            box["kind"] = "challenge"
+            box["deadline"] = time.time() + CHALLENGE_WINDOW_S
+            state = "challenge_sms" if "SMS" in asked["choice"] else "challenge_email"
+            box["state"] = state
+            try:
+                igpublish("cred_state", jobId=box.get("jobId"), state=state)
+            except Exception as e:
+                log.warning("[cred] could not report challenge state: %s", str(e)[:120])
+            log.info("[cred] Instagram asks for a %s code — waiting for the owner",
+                     asked["choice"])
+        if box is None:
+            raise _ChallengeTimeout("no handoff to park the challenge on")
+        # A second call after the code was rejected waits for a NEW code in the
+        # same window instead of reusing the dead one.
+        box["code"] = None
+        evt = box.get("evt")
+        if evt is None:
+            raise _ChallengeTimeout("no event to wait on")
+        evt.clear()
+        wait = max(1, int(box["deadline"] - time.time()))
+        if evt.wait(wait) and box.get("code"):
+            return box["code"]
+        # instagrapi may wrap whatever the handler raises, so the timeout is
+        # recorded here and checked by name-independently below.
+        asked["timeout"] = True
+        raise _ChallengeTimeout("challenge code not provided before the window closed")
+
+    try:
+        cl = _new_client()
+        cl.challenge_code_handler = _handler
+        kwargs = {"username": username, "password": password, "relogin": False}
+        if code:
+            kwargs["verification_code"] = code
+        cl.login(**kwargs)
+        cookies = cl.cookie_dict or {}
+        if not cookies.get("sessionid"):
+            return False, "login returned no sessionid", "failed"
+        jar = {"sessionid": cookies.get("sessionid")}
+        for k in ("ds_user_id", "csrftoken", "mid", "ig_did"):
+            if cookies.get(k):
+                jar[k] = cookies[k]
+        ss.encrypt_jar(jar, JAR)
+        _save_settings(cl)
+        return True, "", ""
+    except Exception as e:
+        name = type(e).__name__
+        if name == "TwoFactorRequired":
+            return False, "2FA code required", "2fa"
+        if asked.get("timeout") or name == "_ChallengeTimeout":
+            return False, "challenge code not provided in time", "challenge_timeout"
+        if name.startswith("Challenge") or name.endswith("ChallengeForm"):
+            # A code WAS supplied and Instagram refused it, or the checkpoint is
+            # one instagrapi cannot finish headlessly (selfie captcha, native
+            # flow, redirect). Never a password problem: say which.
+            if asked.get("choice"):
+                return False, f"challenge not resolved ({name})", "challenge_failed"
+            return False, f"manual verification required ({name})", "failed"
+        return False, str(e)[:200], "failed"
+
+def main() -> int:
+    logging.basicConfig(level=os.environ.get("IG_LOG_LEVEL", "INFO").upper(),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    stop = {"f": False}
+
+    def _stop(signum, frame):
+        stop["f"] = True
+        log.info("[main] stop requested; finishing current loop")
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    ensure_session_key()
+    log.info("[igrunner] starting: jar=%s key=%s loop=%ss",
+             JAR, "present" if KEY else "(unset)", LOOP_S)
+    missing = [n for n, v in [("TG_MGR_TOKEN", MGR_TOKEN), ("IG_TOKEN", IG_TOKEN),
+                               ("IG_SESSION_KEY", KEY), ("BOT_TOKEN", BOT_TOKEN)] if not v]
+    if missing:
+        log.error("[igrunner] missing env: %s — will idle until provided", ", ".join(missing))
+        while not stop["f"]:
+            time.sleep(60)
+        return 2
+    if not Path(JAR).exists():
+        log.warning("[igrunner] session jar not found at %s — waiting for the "
+                    "owner to connect via the Mini App", JAR)
+    try:
+        ensure_deps()
+    except Exception as e:
+        # Keep the process alive so the owner sees a single clear log line
+        # instead of a supervisor restart loop that re-runs pip every minute.
+        log.error("[deps] bootstrap failed: %s — publisher degraded", str(e)[:200])
+    try:
+        ensure_cred_keypair()
+    except Exception as e:
+        log.error("[igrunner] credential keypair init failed: %s", str(e)[:200])
+    while not stop["f"]:
+        try:
+            n = one_tick()
+            log.info("[igrunner] tick done: %d confirmed, idling %ss", n, LOOP_S)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:200]
+            log.warning("[igrunner] HTTP %s: %s — backing off 30s", e.code, body)
+            time.sleep(30)
+            continue
+        except Exception as e:
+            log.warning("[igrunner] tick error: %s — idling", str(e)[:200])
+        for _ in range(LOOP_S):
+            if stop["f"]:
+                break
+            time.sleep(1)
+    log.info("[igrunner] stopped cleanly")
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

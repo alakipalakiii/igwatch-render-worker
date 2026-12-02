@@ -1,0 +1,6 @@
+# Instagram rejects old app versions at login ("Your version of Instagram is
+# out of date"). instagrapi stamps the app version into the User-Agent, so the
+# floor must track it: 3.2.x ships 449.x, 3.0.4 shipped 446.x and was refused.
+instagrapi>=3.2.3
+cryptography>=42.0
+# ffprobe is required for media_pre duration/codec checks (system binary).
