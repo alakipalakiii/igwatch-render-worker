@@ -582,35 +582,57 @@ def _settings_path() -> Path:
     return Path(JAR).parent / "ig_settings.json"
 
 
+# The ONLY settings keys that describe the device/identity. Everything else
+# instagrapi's get_settings() returns — cookies, authorization_data (a bearer
+# token), ig_u_rur/ig_www_claim (auth claims), fbns_auth, last_login — is
+# session/auth material and must never be written to disk.
+_IDENTITY_KEYS = (
+    "uuids", "device_settings", "user_agent", "mid",
+    "country", "country_code", "locale", "timezone_offset", "timezone_name",
+    "push_disabled", "request_timeout",
+    "public_user_agent", "public_graphql_user_agent", "usdid",
+)
+_AUTH_SETTING_KEYS = ("cookies", "authorization_data", "ig_u_rur", "ig_www_claim",
+                      "fbns_auth", "last_login")
+
+
 def _new_client():
     """Build a Client that reuses the SAME device identity as last time.
 
     Instagram binds a challenge to the device that started it, so a retry from
     fresh uuids looks like a new device and re-triggers the checkpoint.
-    instagrapi's own remedy is "retry with the same saved client settings"; we
-    persist them next to the jar after every successful login. Cookies are
-    dropped on load so the client never believes it is already signed in."""
+    instagrapi's own remedy is "retry with the same saved client settings".
+    The identity is saved right after creation, so it survives a failed login
+    too; before this, a failed attempt left nothing on disk and every retry
+    looked like a new device (proven on the host 2026-12-02: two 'suspicious
+    login' prompts)."""
     from instagrapi import Client
     cl = Client()
     p = _settings_path()
     if p.exists():
         try:
             s = json.loads(p.read_text())
+            for k in _AUTH_SETTING_KEYS:   # tolerate a file from an older build
+                s.pop(k, None)
             s["cookies"] = {}
             cl.set_settings(s)
         except Exception as e:
             log.warning("[cred] could not reuse saved device settings: %s", str(e)[:120])
+    else:
+        _save_settings(cl)
     return cl
 
 
 def _save_settings(cl) -> None:
-    """Persist device identity (uuids/device_settings/UA) — never the cookies."""
+    """Persist device identity ONLY (allowlist above) — never cookies, never a
+    token, never an authorization blob. The allowlist is deliberate: a
+    blocklist missed instagrapi's `authorization_data` (a live bearer token)."""
     try:
         p = _settings_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         s = cl.get_settings()
-        s.pop("cookies", None)
-        p.write_text(json.dumps(s))
+        ident = {k: s[k] for k in _IDENTITY_KEYS if k in s}
+        p.write_text(json.dumps(ident))
         try:
             os.chmod(p, 0o600)
         except OSError:
@@ -718,6 +740,16 @@ def _login_thread(job_id, username, password, code, box, deadline) -> None:
         log.error("[cred] challenge rejected for @%s", username)
         _clear_pending(job_id)
         return
+    if state in ("challenge_2sv_incomplete", "challenge_redirect"):
+        # The challenge exists but the library CANNOT continue it headlessly
+        # (no code-entry chain, or a native/Bloks redirect). Reporting that
+        # explicitly is the honest answer — never "waiting for a code", never
+        # a password error.
+        igpublish("cred_state", jobId=report_id, state="challenge_unsupported", error=err)
+        igpublish("login_done", ok=False, username=username, error=err)
+        log.error("[cred] @%s: challenge not finishable here (%s)", username, state)
+        _clear_pending(job_id)
+        return
     igpublish("cred_state", jobId=report_id, state="failed", error=err)
     igpublish("login_done", ok=False, username=username, error=err)
     log.error("[cred] login FAILED @%s: %s", username, err)
@@ -790,6 +822,64 @@ def _silence_instagrapi_code_print() -> None:
         pass
 
 
+def _single_caa_attempt(cl) -> None:
+    """One owner submission must produce AT MOST one CAA attempt.
+
+    instagrapi 3.2.24's login_legacy re-enters CAA when the legacy endpoint
+    answers `needs_upgrade` (auth.py `_try_caa_login`). Proven on the host
+    2026-12-02: one credential handoff raised TWO two-step-verification
+    entrypoints — i.e. the owner got two device-approval prompts for one
+    click. Disabling the internal retry does not change the outcome (the
+    original legacy error still surfaces); it only removes the duplicate
+    prompt. Our own flow never auto-retries a login either."""
+    try:
+        def _refuse(*a, **k):
+            log.info("[cred] skipping instagrapi's internal CAA retry "
+                     "(one attempt per submission)")
+            return False
+        cl._try_caa_login = _refuse
+    except Exception:
+        pass
+
+
+def _caa_challenge_type(exc) -> str:
+    """Classify the challenge instagrapi's CAA outcome actually raised.
+
+    Returns '' when there is no CAA evidence, otherwise:
+      'caa_2sv_incomplete' — a two-step-verification entrypoint was raised but
+                       the response carried no code_entry step. instagrapi
+                       CAN continue 2SV only through the code_entry chain
+                       (bloks_caa_resolve_two_step_verification); without it
+                       the challenge cannot be finished headlessly. This is
+                       what the host hit on 2026-12-02.
+      'caa_2sv'      — a 2SV context with the code-entry chain (the library
+                       can park it for an owner code).
+      'caa_redirect' — a Bloks/native redirect checkpoint the library refuses.
+      'caa_other'    — CAA produced no session for another reason.
+    The legacy message ('version out of date') is NOT the challenge type."""
+    out = getattr(exc, "caa_initial_outcome", None)
+    if not isinstance(out, dict):
+        return ""
+    try:
+        blob = json.dumps({"r": out.get("result"), "ts": out.get("two_step")})
+    except Exception:
+        return ""
+    if "missing code_entry" in blob or "missing entrypoint" in blob:
+        return "caa_2sv_incomplete"
+    if "code_entry" in blob:
+        return "caa_2sv"
+    if "redirect" in blob.lower():
+        return "caa_redirect"
+    if "two_step_verification" in blob:
+        return "caa_2sv_incomplete"
+    return "caa_other"
+
+
+def _caa_two_step_evidence(exc) -> bool:
+    """Kept for older callers/tests: True when the CAA outcome shows 2SV."""
+    return _caa_challenge_type(exc) in ("caa_2sv", "caa_2sv_incomplete")
+
+
 def _do_login(username, password, code="", box=None, deadline=None):
     """ONE instagrapi login attempt. Returns (ok, error, state).
 
@@ -847,6 +937,7 @@ def _do_login(username, password, code="", box=None, deadline=None):
 
     try:
         cl = _new_client()
+        _single_caa_attempt(cl)
         cl.challenge_code_handler = _handler
         kwargs = {"username": username, "password": password, "relogin": False}
         if code:
@@ -875,6 +966,23 @@ def _do_login(username, password, code="", box=None, deadline=None):
             if asked.get("choice"):
                 return False, f"challenge not resolved ({name})", "challenge_failed"
             return False, f"manual verification required ({name})", "failed"
+        # instagrapi 3.2.24: the CAA attempt raised a challenge, then the
+        # legacy fallback (and its internal CAA retry, now disabled) failed
+        # too. Classify what CAA actually raised — a bare 2SV entrypoint is
+        # NOT proof of a device approval prompt.
+        ch = _caa_challenge_type(e)
+        if ch == "caa_2sv_incomplete":
+            return False, ("Instagram asked for two-step verification, but the "
+                           "response has no code-entry step — the library cannot "
+                           "continue it headlessly. Complete the verification in "
+                           "the Instagram app, then connect again"), "challenge_2sv_incomplete"
+        if ch == "caa_2sv":
+            return False, "Instagram requires a 2FA/verification code", "2fa"
+        if ch == "caa_redirect":
+            return False, ("Instagram requires manual verification in the app "
+                           f"({ch})"), "failed"
+        if ch == "caa_other":
+            return False, f"CAA login failed ({name})", "failed"
         return False, str(e)[:200], "failed"
 
 def main() -> int:
