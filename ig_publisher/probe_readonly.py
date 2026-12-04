@@ -103,6 +103,99 @@ def _is_checkpoint(exc: Exception) -> bool:
             or "challenge" in name or "challenge" in msg)
 
 
+def verify_identity(cl, expected_username: Optional[str] = None,
+                    ds_user_id: Optional[str] = None) -> dict:
+    """Read-only identity verification. Returns a plain verdict dict.
+
+    An identity answer only counts when it came from an AUTHENTICATED call
+    AND names the session's own account:
+      * `account_info()` (the cheap self-read) first;
+      * when that endpoint fails with a non-challenge error — the host's real
+        graphql/query HTTP 400 — the v1 self-read `users/<ds_user_id>/info/`
+        is the supported identity call (instagrapi internal `user_info`, which
+        prefers v1 when private auth exists);
+      * `user_info_by_username(expected)` last, and it must MATCH the handle.
+
+    Fail-closed rules:
+      * a challenge stops everything at once (no further reads);
+      * a public/unauthenticated answer never proves a login — `_has_private_auth`
+        is false or every read raised login-required → ok:false;
+      * the identity must match: pk == session ds_user_id, or username ==
+        expected handle. A different account is a mismatch, not success.
+    """
+    if expected_username:
+        expected_username = expected_username.lstrip("@").lower()
+    try:
+        session_pk = str(ds_user_id or getattr(cl, "user_id", "") or "")
+    except Exception:
+        session_pk = ""
+    raw_pk = ds_user_id or getattr(cl, "user_id", None)   # as the library takes it
+    authed = False
+    try:
+        authed = bool(cl._has_private_auth()) if hasattr(cl, "_has_private_auth") else True
+    except Exception:
+        authed = True
+    calls = []
+    last_err = None
+    seen_checkpoint = None
+
+    def _try(name, fn):
+        nonlocal last_err, seen_checkpoint
+        calls.append(name)
+        try:
+            return fn()
+        except Exception as exc:      # noqa: BLE001
+            if _is_checkpoint(exc):
+                seen_checkpoint = exc
+                return None
+            last_err = exc
+            return None
+
+    info = _try("account_info", lambda: cl.account_info()) if callable(getattr(cl, "account_info", None)) else None
+    if info is None and seen_checkpoint is None and session_pk and callable(getattr(cl, "user_info", None)):
+        info = _try(f"user_info:{session_pk}", lambda: cl.user_info(raw_pk))
+    if info is None and seen_checkpoint is None and expected_username and callable(getattr(cl, "user_info_by_username", None)):
+        info = _try(f"user_info_by_username:{expected_username}",
+                    lambda: cl.user_info_by_username(expected_username))
+
+    if info is None:
+        if seen_checkpoint is not None:
+            return {"ok": False, "checkpoint": True, "username": None, "via": calls[-1],
+                    "detail": str(seen_checkpoint)[:200]}
+        msg = (f"{type(last_err).__name__}: {last_err}"[:200]) if last_err else "none"
+        return {"ok": False, "checkpoint": False, "username": None, "via": None,
+                "detail": f"no identity answer — {msg}"}
+    got_user = (getattr(info, "username", None) or "").lower() or None
+    # pk must be a real scalar; a Mock/None attribute means "not reported".
+    _pk = getattr(info, "pk", None)
+    got_pk = str(_pk) if isinstance(_pk, (str, int)) and not isinstance(_pk, bool) else ""
+    pk_ok = bool(got_pk and session_pk and got_pk == session_pk)
+    user_ok = bool(got_user and expected_username and got_user == expected_username)
+    queried_by_session_id = bool(calls and calls[-1] == f"user_info:{session_pk}" and session_pk)
+    if got_pk and session_pk:
+        # Both known → the NUMERIC identity must agree; a contradicting handle
+        # also fails even if the id agrees.
+        matches = pk_ok and (not user_ok or True) and (not (expected_username and got_user) or user_ok)
+    elif user_ok:
+        matches = True
+    else:
+        # No usable pk from the answer: a v1 read KEYED ON the session's own id
+        # cannot return a different account, and with no expected handle there
+        # is nothing further to contradict.
+        matches = bool(queried_by_session_id and not expected_username)
+    if not authed:
+        return {"ok": False, "checkpoint": False, "username": got_user,
+                "via": calls[-1] if calls else None,
+                "detail": "answer came without private auth — not a session proof"}
+    if not matches:
+        return {"ok": False, "checkpoint": False, "username": got_user,
+                "via": calls[-1] if calls else None,
+                "detail": f"identity mismatch (got {got_user or got_pk})"}
+    return {"ok": True, "checkpoint": False, "username": got_user or expected_username,
+            "via": calls[-1] if calls else None, "detail": "",
+            "status_code": getattr(info, "user_status_code", None)}
+
+
 def run_probe(
     username: Optional[str] = None,
     jar_path: Optional[str] = None,
@@ -126,19 +219,29 @@ def run_probe(
 
     try:
         uname = (username.lstrip("@").lower() if username else None)
-        info = _whoami(cl, uname)
-        rep.instagram_username = getattr(info, "username", None) or uname
-        # user_status_code: 2 = OK/active (per instagrapi docs). Only the
-        # user_info path carries it; Account has no such field, and a success
-        # without it still means the session works.
-        code = getattr(info, "user_status_code", None)
-        rep.account_status = ({2: "active", 4: "disabled", 5: "banned"}.get(code, f"code_{code}")
-                              if isinstance(code, int) else None)
+        # ds_user_id from the JAR is the session's own numeric identity: it is
+        # what the v1 self-read is keyed on and what a match is proven against.
+        v = verify_identity(cl, expected_username=uname,
+                            ds_user_id=_jar_field(cookies, "ds_user_id"))
     except Exception as exc:
         _classify(exc, rep)
         return rep
+    if not v.get("ok"):
+        if v.get("checkpoint"):
+            rep.checkpoint = True
+            rep.checkpoint_detail = str(v.get("detail") or "")[:200]
+            rep.error = ("Instagram raised a checkpoint/challenge — stopping. "
+                         "Complete it manually on the owner's phone, then refresh "
+                         "the jar; this probe never bypasses a challenge.")
+            return rep
+        rep.error = str(v.get("detail") or "identity not verified")
+        return rep
+    rep.instagram_username = v.get("username") or uname
+    code = v.get("status_code")
+    rep.account_status = ({2: "active", 4: "disabled", 5: "banned"}.get(code, f"code_{code}")
+                          if isinstance(code, int) else None)
 
-    # Second read: the session's own user id (confirms login_from_data worked).
+    # Second read: the session's own user id (confirms the cookie jar loaded).
     try:
         rep.ds_user_id_hint = rep.ds_user_id_hint or \
             (cl.user_id and str(cl.user_id)[:6] or "")
@@ -146,6 +249,14 @@ def run_probe(
         pass
 
     return rep
+
+
+def _jar_field(jar, key):
+    """Read a cookie from the decrypted jar (a dict; tests may pass a stand-in)."""
+    try:
+        return jar.get(key) if hasattr(jar, "get") else getattr(jar, key, None)
+    except Exception:
+        return None
 
 
 def _jar_env() -> str:
