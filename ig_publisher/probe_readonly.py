@@ -191,11 +191,10 @@ def verify_identity(cl, expected_username: Optional[str] = None,
     info = _try("account_info", lambda: cl.account_info()) if callable(getattr(cl, "account_info", None)) else None
     if info is None and seen_checkpoint is None and callable(getattr(cl, "private_request", None)):
         info = _try("current_user_raw", lambda: _read_identity_raw(cl))
-    if info is None and seen_checkpoint is None and session_pk and callable(getattr(cl, "user_info", None)):
-        info = _try(f"user_info:{session_pk}", lambda: cl.user_info(raw_pk))
-    # NO user_info_by_username: that family falls back to the PUBLIC graphql
-    # profile read, which answers for ANY public account without a login — it
-    # must never count as proof of authentication.
+    # NO user_info / user_info_by_username fallbacks: instagrapi's user_info
+    # family internally falls back to the PUBLIC graphql profile read, which
+    # answers for ANY public account WITHOUT a login. Only the two paths above
+    # are authenticated self-reads; everything else must fail closed.
     via = calls[-1] if calls else None
     if info is None:
         if seen_checkpoint is not None:
