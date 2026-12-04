@@ -103,6 +103,33 @@ def _is_checkpoint(exc: Exception) -> bool:
             or "challenge" in name or "challenge" in msg)
 
 
+def _read_identity_raw(cl):
+    """Authenticated self-read WITHOUT the library's pydantic models.
+
+    Proven 2026-12-04: the host's HTTP 200 bodies were discarded by the
+    library's typed extraction — Account/User models REQUIRE cosmetic fields
+    (profile_pic_url, media_count, is_business, …); a payload missing one
+    raises ValidationError inside account_info()/user_info_v1(), and
+    `user_info` then falls back to the PUBLIC graphql leg (HTTP 400 on this
+    host) — which surfaced as 'no identity answer'. The same private
+    endpoint, read as a dict, carries pk/username and IS the session-bound
+    proof (Authorization + this session's cookies), so it replaces the model
+    step rather than bypassing anything: a public read still never counts.
+    """
+    if not callable(getattr(cl, "private_request", None)):
+        raise LookupError("client has no private_request")
+    res = cl.private_request("accounts/current_user/?edit=true")
+    user = res.get("user") if isinstance(res, dict) else None
+    if not isinstance(user, dict):
+        raise LookupError("current_user answer carried no user object")
+
+    class _Ident:
+        pk = user.get("pk")
+        username = user.get("username")
+        user_status_code = user.get("status")
+    return _Ident()
+
+
 def verify_identity(cl, expected_username: Optional[str] = None,
                     ds_user_id: Optional[str] = None) -> dict:
     """Read-only identity verification. Returns a plain verdict dict.
@@ -152,6 +179,8 @@ def verify_identity(cl, expected_username: Optional[str] = None,
             return None
 
     info = _try("account_info", lambda: cl.account_info()) if callable(getattr(cl, "account_info", None)) else None
+    if info is None and seen_checkpoint is None and callable(getattr(cl, "private_request", None)):
+        info = _try("current_user_raw", lambda: _read_identity_raw(cl))
     if info is None and seen_checkpoint is None and session_pk and callable(getattr(cl, "user_info", None)):
         info = _try(f"user_info:{session_pk}", lambda: cl.user_info(raw_pk))
     if info is None and seen_checkpoint is None and expected_username and callable(getattr(cl, "user_info_by_username", None)):
@@ -170,19 +199,16 @@ def verify_identity(cl, expected_username: Optional[str] = None,
     _pk = getattr(info, "pk", None)
     got_pk = str(_pk) if isinstance(_pk, (str, int)) and not isinstance(_pk, bool) else ""
     pk_ok = bool(got_pk and session_pk and got_pk == session_pk)
-    user_ok = bool(got_user and expected_username and got_user == expected_username)
-    queried_by_session_id = bool(calls and calls[-1] == f"user_info:{session_pk}" and session_pk)
-    if got_pk and session_pk:
-        # Both known → the NUMERIC identity must agree; a contradicting handle
-        # also fails even if the id agrees.
-        matches = pk_ok and (not user_ok or True) and (not (expected_username and got_user) or user_ok)
-    elif user_ok:
-        matches = True
+    # OWNER RULE (2026-12-04): a session-id match alone is NOT proof, and a 200
+    # is not proof of identity. The destination handle must be present in the
+    # answer and equal the expected one; when the session pk is known, it must
+    # also agree. Without an expected handle an answer is accepted only with a
+    # reported username AND the session pk match — nothing weaker.
+    if expected_username:
+        matches = bool(got_user and got_user == expected_username
+                       and (not got_pk or not session_pk or pk_ok))
     else:
-        # No usable pk from the answer: a v1 read KEYED ON the session's own id
-        # cannot return a different account, and with no expected handle there
-        # is nothing further to contradict.
-        matches = bool(queried_by_session_id and not expected_username)
+        matches = bool(got_user and got_pk and pk_ok)
     if not authed:
         return {"ok": False, "checkpoint": False, "username": got_user,
                 "via": calls[-1] if calls else None,
