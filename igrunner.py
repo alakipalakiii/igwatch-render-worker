@@ -943,13 +943,32 @@ def _do_login(username, password, code="", box=None, deadline=None):
         if code:
             kwargs["verification_code"] = code
         cl.login(**kwargs)
+        # instagrapi 3.2.24 sessions come in TWO interchangeable shapes:
+        #   cookies.sessionid  (legacy)   |   authorization_data (CAA flow —
+        # the host's Nov-5/CAA login answered 200 with ig-set-authorization and
+        # NO sessionid cookie; a cookie-only check threw that session away).
+        # `cl.sessionid` is the library's own accessor: cookie first, then
+        # authorization_data["sessionid"] (auth.py:1052). Only its presence
+        # means the login is usable — mere Material is not proof of identity;
+        # the read-only probe still has to confirm the account.
         cookies = cl.cookie_dict or {}
-        if not cookies.get("sessionid"):
-            return False, "login returned no sessionid", "failed"
-        jar = {"sessionid": cookies.get("sessionid")}
+        auth_data = getattr(cl, "authorization_data", None) or {}
+        sid = cookies.get("sessionid") or (auth_data.get("sessionid") if isinstance(auth_data, dict) else None) or getattr(cl, "sessionid", "") or ""
+        if not sid:
+            return False, "login returned no session (no sessionid cookie, no authorization_data)", "failed"
+        jar = {"sessionid": sid}
+        if cookies.get("sessionid"):
+            jar["sessionid"] = cookies.get("sessionid")
+        else:
+            # Authorization-only session: the library builds the Bearer header
+            # from authorization_data; keep it structured (never the raw header).
+            # session_store validates the structure and refuses unusable data.
+            jar["authorization_data"] = auth_data
         for k in ("ds_user_id", "csrftoken", "mid", "ig_did"):
             if cookies.get(k):
                 jar[k] = cookies[k]
+        if "ds_user_id" not in jar and isinstance(auth_data, dict) and auth_data.get("ds_user_id"):
+            jar["ds_user_id"] = auth_data["ds_user_id"]
         ss.encrypt_jar(jar, JAR)
         _save_settings(cl)
         return True, "", ""

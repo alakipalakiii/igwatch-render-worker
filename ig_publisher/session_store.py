@@ -82,8 +82,14 @@ def encrypt_jar(cookies: dict, jar_path: str) -> str:
     """
     key = _resolve_key()
     jar = {k: cookies.get(k) for k in _JAR_FIELDS if cookies.get(k)}
-    if not jar.get("sessionid"):
-        raise SessionStoreError("cookies dict has no 'sessionid' — nothing to encrypt")
+    auth = cookies.get(_AUTH_FIELD)
+    if isinstance(auth, dict) and auth:
+        jar[_AUTH_FIELD] = _clean_auth(auth)   # structured, never the raw header
+        if not jar[_AUTH_FIELD]:
+            jar.pop(_AUTH_FIELD, None)
+    # A session is usable with EITHER a sessionid cookie OR authorization data.
+    if not jar.get("sessionid") and not jar.get(_AUTH_FIELD):
+        raise SessionStoreError("cookies dict has no 'sessionid' and no usable authorization_data — nothing to encrypt")
     payload = _serialize(jar)
     nonce = os.urandom(12)
     blob = AESGCM(key).encrypt(nonce, payload, associated_data=b"igwatch_v1")
@@ -121,6 +127,40 @@ _JAR_FIELDS = (
     "sessionid", "ds_user_id", "csrftoken", "mid", "ig_did",
     "igdt", "sessionid_legacy", "ig-shb", "shb_id", "maphash",
 )
+# instagrapi 3.2.x CAA logins can hand back ONLY a structured authorization
+# (ig-set-authorization header) with no sessionid cookie. It is kept inside
+# the same encrypted container, as a dict — never as a raw Bearer string and
+# never as a pretend cookie. `load_session` restores it through the library's
+# supported `settings["authorization_data"]` mechanism (auth.py init()).
+_AUTH_FIELD = "authorization_data"
+
+
+def _clean_auth(auth: dict) -> dict:
+    """Structural validation against instagrapi 3.2.24's authorization_data.
+
+    The library's `authorization` property base64-encodes a JSON dump of this
+    dict and prefixes `Bearer IGT:2:`; `user_id`/`sessionid` read `ds_user_id`
+    / `sessionid` from it (auth.py:1052,1072). Anything that cannot produce a
+    usable session is rejected instead of being persisted:
+      * must be a non-empty dict of scalars (no nested objects/lists);
+      * must carry at least one of ds_user_id / sessionid;
+      * ds_user_id must be numeric; sessionid must be a plausible long string.
+    """
+    if not isinstance(auth, dict) or not auth:
+        return {}
+    clean = {k: v for k, v in auth.items()
+             if isinstance(k, str) and isinstance(v, (str, int, bool))}
+    if not clean:
+        return {}
+    uid = clean.get("ds_user_id")
+    if uid is not None and not str(uid).isdigit():
+        return {}
+    sid = clean.get("sessionid")
+    if sid is not None and (not isinstance(sid, str) or len(sid) < 30):
+        return {}
+    if not clean.get("ds_user_id") and not clean.get("sessionid"):
+        return {}
+    return clean
 
 
 def _serialize(d: dict) -> bytes:
@@ -180,8 +220,17 @@ def load_session(jar_path: str | None = None,
     # what `login_by_sessionid` does internally, but that one also needs the
     # sessionid to start with the numeric user id. Prefer the explicit
     # cookie-dict path so a jar carrying ds_user_id/csrftoken is honoured.
-    cookies_dict = {k: v for k, v in cookies.items() if v}
+    cookies_dict = {k: v for k, v in cookies.items() if v and k != _AUTH_FIELD}
     cl.settings["cookies"] = cookies_dict
+    # CAA sessions: restore the structured authorization through the library's
+    # OWN setting — init() reads settings["authorization_data"] (auth.py:631)
+    # and `authorization` builds the Bearer header from it. No raw header, no
+    # invented cookie field.
+    auth = cookies.get(_AUTH_FIELD)
+    if isinstance(auth, dict) and auth:
+        clean_auth = _clean_auth(auth)
+        if clean_auth:
+            cl.settings["authorization_data"] = clean_auth
     cl.init()
     if not getattr(cl, "user_id", None) and cookies.get("ds_user_id"):
         cl.user_id = str(cookies["ds_user_id"])
