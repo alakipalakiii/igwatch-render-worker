@@ -103,6 +103,16 @@ def _is_checkpoint(exc: Exception) -> bool:
             or "challenge" in name or "challenge" in msg)
 
 
+_PUBLIC_VIAS = ("user_info_by_username", "user_info_gql", "_user_info_public")
+
+
+def _via_is_public(via) -> bool:
+    """A public-profile reader can answer for anyone without a login."""
+    if not via:
+        return False
+    return any(p in str(via) for p in _PUBLIC_VIAS)
+
+
 def _read_identity_raw(cl):
     """Authenticated self-read WITHOUT the library's pydantic models.
 
@@ -183,42 +193,38 @@ def verify_identity(cl, expected_username: Optional[str] = None,
         info = _try("current_user_raw", lambda: _read_identity_raw(cl))
     if info is None and seen_checkpoint is None and session_pk and callable(getattr(cl, "user_info", None)):
         info = _try(f"user_info:{session_pk}", lambda: cl.user_info(raw_pk))
-    if info is None and seen_checkpoint is None and expected_username and callable(getattr(cl, "user_info_by_username", None)):
-        info = _try(f"user_info_by_username:{expected_username}",
-                    lambda: cl.user_info_by_username(expected_username))
-
+    # NO user_info_by_username: that family falls back to the PUBLIC graphql
+    # profile read, which answers for ANY public account without a login — it
+    # must never count as proof of authentication.
+    via = calls[-1] if calls else None
     if info is None:
         if seen_checkpoint is not None:
-            return {"ok": False, "checkpoint": True, "username": None, "via": calls[-1],
+            return {"ok": False, "checkpoint": True, "username": None, "via": via,
                     "detail": str(seen_checkpoint)[:200]}
         msg = (f"{type(last_err).__name__}: {last_err}"[:200]) if last_err else "none"
         return {"ok": False, "checkpoint": False, "username": None, "via": None,
                 "detail": f"no identity answer — {msg}"}
+    if authed is False:
+        return {"ok": False, "checkpoint": False, "username": None, "via": via,
+                "detail": "answer came without private auth — not a session proof"}
+    if _via_is_public(via):
+        return {"ok": False, "checkpoint": False, "username": None, "via": via,
+                "detail": "answer came from a public-profile read — not a session proof"}
     got_user = (getattr(info, "username", None) or "").lower() or None
     # pk must be a real scalar; a Mock/None attribute means "not reported".
     _pk = getattr(info, "pk", None)
     got_pk = str(_pk) if isinstance(_pk, (str, int)) and not isinstance(_pk, bool) else ""
     pk_ok = bool(got_pk and session_pk and got_pk == session_pk)
-    # OWNER RULE (2026-12-04): a session-id match alone is NOT proof, and a 200
-    # is not proof of identity. The destination handle must be present in the
-    # answer and equal the expected one; when the session pk is known, it must
-    # also agree. Without an expected handle an answer is accepted only with a
-    # reported username AND the session pk match — nothing weaker.
-    if expected_username:
-        matches = bool(got_user and got_user == expected_username
-                       and (not got_pk or not session_pk or pk_ok))
-    else:
-        matches = bool(got_user and got_pk and pk_ok)
-    if not authed:
-        return {"ok": False, "checkpoint": False, "username": got_user,
-                "via": calls[-1] if calls else None,
-                "detail": "answer came without private auth — not a session proof"}
+    # OWNER RULE: an authenticated self-read must report the SESSION'S OWN user
+    # id AND the expected handle. A handle-only or pk-only answer is refused.
+    user_ok = bool(got_user and expected_username and got_user == expected_username)
+    matches = bool(got_pk and pk_ok and user_ok) if expected_username \
+        else bool(got_pk and pk_ok and got_user)
     if not matches:
-        return {"ok": False, "checkpoint": False, "username": got_user,
-                "via": calls[-1] if calls else None,
+        return {"ok": False, "checkpoint": False, "username": got_user, "via": via,
                 "detail": f"identity mismatch (got {got_user or got_pk})"}
-    return {"ok": True, "checkpoint": False, "username": got_user or expected_username,
-            "via": calls[-1] if calls else None, "detail": "",
+    return {"ok": True, "checkpoint": False, "username": got_user,
+            "via": via, "detail": "",
             "status_code": getattr(info, "user_status_code", None)}
 
 

@@ -267,10 +267,21 @@ def _main() -> int:
         print(encrypt_jar(jar, dst))
         return 0
     if cmd == "decrypt":
+        # SAFE METADATA ONLY. The old dump printed `v[:6] + "..."` — a real
+        # secret fragment — and dumped nested authorization_data verbatim.
+        # Field names, value types and counts only; never a byte of a value.
         jar = decrypt_jar(args[1])
         import json as _j
-        print(_j.dumps({k: (v[:6] + "..." if isinstance(v, str) else v)
-                        for k, v in jar.items()}, indent=2))
+
+        def _meta(v):
+            if isinstance(v, str):
+                return {"type": "str", "len_class": ">0" if v else "empty"}
+            if isinstance(v, dict):
+                return {"type": "dict", "keys": sorted(k for k in v if isinstance(k, str))}
+            if isinstance(v, bool):
+                return {"type": "bool"}
+            return {"type": type(v).__name__}
+        print(_j.dumps({k: _meta(v) for k, v in jar.items()}, indent=2))
         return 0
     print(f"unknown command: {cmd}")
     return 2

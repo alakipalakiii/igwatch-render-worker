@@ -956,20 +956,41 @@ def _do_login(username, password, code="", box=None, deadline=None):
         sid = cookies.get("sessionid") or (auth_data.get("sessionid") if isinstance(auth_data, dict) else None) or getattr(cl, "sessionid", "") or ""
         if not sid:
             return False, "login returned no session (no sessionid cookie, no authorization_data)", "failed"
-        jar = {"sessionid": sid}
+        jar = {}
         if cookies.get("sessionid"):
             jar["sessionid"] = cookies.get("sessionid")
         else:
             # Authorization-only session: the library builds the Bearer header
             # from authorization_data; keep it structured (never the raw header).
-            # session_store validates the structure and refuses unusable data.
+            # A sessionid is NOT invented here — the library's own accessor
+            # already covers authorization_data["sessionid"], and a synthesized
+            # cookie would misrepresent the session shape (and be sent as one).
             jar["authorization_data"] = auth_data
         for k in ("ds_user_id", "csrftoken", "mid", "ig_did"):
             if cookies.get(k):
                 jar[k] = cookies[k]
         if "ds_user_id" not in jar and isinstance(auth_data, dict) and auth_data.get("ds_user_id"):
             jar["ds_user_id"] = auth_data["ds_user_id"]
-        ss.encrypt_jar(jar, JAR)
+        # VALIDATE BEFORE REPLACING THE LIVE JAR: restore the candidate session
+        # from a temp file and prove the authenticated identity with a
+        # read-only self-read. Only then may it become the real session and
+        # login_done(ok) may be reported.
+        candidate = JAR + ".candidate"
+        try:
+            ss.encrypt_jar(jar, candidate)
+            cl2 = ss.load_session(candidate)
+            from ig_publisher import probe_readonly as _pr
+            v = _pr.verify_identity(cl2, expected_username=username,
+                                    ds_user_id=jar.get("ds_user_id"))
+            if not v.get("ok"):
+                return False, f"candidate session failed identity check: {v.get('detail')}", "failed"
+            os.replace(candidate, JAR)
+        finally:
+            try:
+                if os.path.exists(candidate):
+                    os.unlink(candidate)
+            except OSError:
+                pass
         _save_settings(cl)
         return True, "", ""
     except Exception as e:
