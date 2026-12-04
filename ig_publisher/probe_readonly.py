@@ -169,9 +169,11 @@ def verify_identity(cl, expected_username: Optional[str] = None,
     raw_pk = ds_user_id or getattr(cl, "user_id", None)   # as the library takes it
     authed = False
     try:
-        authed = bool(cl._has_private_auth()) if hasattr(cl, "_has_private_auth") else True
+        # FAIL-CLOSED: a client that cannot PROVE private auth (missing
+        # accessor, or it raises) is treated as unauthenticated.
+        authed = bool(cl._has_private_auth()) if hasattr(cl, "_has_private_auth") else False
     except Exception:
-        authed = True
+        authed = False
     calls = []
     last_err = None
     seen_checkpoint = None
