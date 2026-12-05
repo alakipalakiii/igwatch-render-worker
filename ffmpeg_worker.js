@@ -264,7 +264,10 @@ function ffmpegPath() {
 // immediate re-poll. Idle polling sends NO heartbeat requests — heartbeats run
 // only for an actively claimed job (startHeartbeat, in processJob). Orphan/
 // crash-recovery sweeps are available on demand via fhm_control 'sweep'.
-const IDLE_BACKOFF_S = [30, 60, 120, 300];
+// Floor raised 30→60 s (2026-12-05): every claim poll carries the module
+// closure, and the Free plan meters bytes. Responsiveness that matters is
+// claim→render, not the first idle poll: a busy reply re-checks immediately.
+const IDLE_BACKOFF_S = [60, 120, 240, 360];
 const MAX_429_WAIT_S = 300;
 const startIdleDelay = () => IDLE_BACKOFF_S[0];
 function nextIdleDelay(curS) {
@@ -360,6 +363,30 @@ async function ffm(action, body) {
 // manage /get endpoint on EVERY boot; the local JSON file is only a fallback
 // for when that fetch itself fails (see loadMgrSources).
 const MGR_SOURCES_FILE = PATH.join(__dirname, '.mgr_sources.json');
+// Transitive closure of one module over its relative imports, taken from the
+// canonical map. Mirrors igrunner._closure (proven by test_mgr_closure.py).
+const REL_IMPORT_RE = /from\s+['"](\.[^'"]+)['"]/g;
+function pickClosure(mods, entry) {
+  if (!mods[entry]) throw new Error(`canonical set has no ${entry}`);
+  const picked = {};
+  const seen = new Set();
+  const stack = [entry];
+  while (stack.length) {
+    const m = stack.pop();
+    if (seen.has(m) || !mods[m]) continue;
+    seen.add(m);
+    picked[m] = mods[m];
+    REL_IMPORT_RE.lastIndex = 0;
+    let x;
+    while ((x = REL_IMPORT_RE.exec(mods[m]))) {
+      let dep = x[1];
+      if (dep.endsWith('.js')) dep = dep.slice(0, -3);
+      dep = PATH.posix.normalize(PATH.posix.join(PATH.posix.dirname(m), dep));
+      if (mods[dep] && !seen.has(dep)) stack.push(dep);
+    }
+  }
+  return picked;
+}
 let mgrSources = null;
 async function loadMgrSources(refresh) {
   if (mgrSources && !refresh) return mgrSources;
@@ -396,8 +423,13 @@ async function loadMgrSources(refresh) {
   // rsshub/igembed → igconnect, and adding an import anywhere breaks it with
   // MODULE_NOT_FOUND. The platform hands us every module; passing them all is
   // exactly its contract and always resolves.
-  const picked = {};
-  for (const k of Object.keys(mods)) picked[k] = mods[k];
+  // PER-MODULE CLOSURE, not the whole set. Sending all ~47 modules (~534 KB)
+  // on every claim poll — ~2880 polls/day at the 30 s floor — is ~1.5 GB/day:
+  // the Free plan's whole quota, twice. The platform resolves imports from
+  // `sources` by name, so only worker_ffm's transitive closure is needed.
+  // Same rule the igrunner already proved (test_mgr_closure.py): a missing
+  // name raises a loud MODULE_NOT_FOUND instead of silently shipping the set.
+  const picked = pickClosure(mods, 'endpoints/worker_ffm');
   if (!picked['endpoints/worker_ffm']) {
     try {
       const cached = JSON.parse(FS.readFileSync(MGR_SOURCES_FILE, 'utf8'));
@@ -1457,14 +1489,18 @@ async function main() {
         continue;
       }
       if (!r.job) {
-        // No render job: try a poster job. One frame, cheap — never a render.
-        // Logged on EVERY poll (stdout) so the owner can see the poster queue
-        // is actually being polled, not silently skipped.
-        try {
-          const pj = await ffm('posterClaim', {});
-          console.log(`[poster] claim: ${pj && pj.job ? 'job=' + pj.job.postId : 'none'}`);
-          if (pj && pj.job) { await processPoster(pj.job); continue; }
-        } catch (e) { console.log('[poster] claim error: ' + (e && e.message)); }
+        // No render job. The claim REPLY already told us whether a poster job
+        // is waiting (posterWaiting), so the extra posterClaim manage/run —
+        // ~144 KB of module sources each idle poll — only happens when there
+        // actually is one. `posterWaiting` absent (old endpoint) → keep the
+        // old unconditional probe.
+        if (r.posterWaiting !== false) {
+          try {
+            const pj = await ffm('posterClaim', {});
+            console.log(`[poster] claim: ${pj && pj.job ? 'job=' + pj.job.postId : 'none'}`);
+            if (pj && pj.job) { await processPoster(pj.job); continue; }
+          } catch (e) { console.log('[poster] claim error: ' + (e && e.message)); }
+        }
         await sleep(idleS * 1000);
         idleS = nextIdleDelay(idleS);
         continue;

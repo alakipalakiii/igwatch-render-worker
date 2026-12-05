@@ -41,7 +41,7 @@ Env (FadeHost app UI, NEVER in source or logs):
   IG_SESSION_JAR  e.g. /data/igwatch/ig_session.enc
   IG_SESSION_KEY  32-byte hex
   IG_USERNAME     sanity-check only
-  IG_LOOP_S       poll interval, default 120
+  IG_LOOP_S       poll interval, default 270 (idle); a busy result re-checks in 20
 """
 from __future__ import annotations
 
@@ -70,7 +70,14 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 IG_TOKEN = os.environ.get("IG_TOKEN", "") or os.environ.get("FHM_TOKEN", "")
 JAR = os.environ.get("IG_SESSION_JAR", "/data/igwatch/ig_session.enc")
 KEY = os.environ.get("IG_SESSION_KEY", "")
-LOOP_S = int(os.environ.get("IG_LOOP_S", "120"))
+# 270 s, not 300: the Mini App handoff TTL is 300 s (igconnect TTL_S).
+# An idle 300 s loop races the TTL — a submit landing just after a poll
+# would be expired by the next one and the owner would see nothing happen.
+LOOP_S = int(os.environ.get("IG_LOOP_S", "270"))
+# When a tick reports work (due entries, a pending probe, a consumed
+# handoff), poll again quickly instead of waiting the full interval.
+BUSY_S = 20
+_BUSY = False   # set by one_tick when the last reply showed work
 
 def ensure_session_key() -> str:
     """Return the jar encryption key, creating it on first boot if the env var
@@ -426,11 +433,21 @@ def publish_one(post: dict, mode: str, as_reel: bool,
 # --- the loop --------------------------------------------------------------
 def one_tick() -> int:
     """One poll: gate on master switch, probe the session, run each due post.
-    Returns the number of confirmed publishes this tick."""
-    st = igpublish("status")
+    Returns the number of confirmed publishes this tick. Sets the module-level
+    BUSY flag when the reply showed work a quick re-poll would catch.
+
+    ONE manage/run per tick (`poll` = status + due): every call carries the
+    module closure (~75 KB) and the Free plan meters traffic per byte, so two
+    calls a tick was ~216 MB/day at 120 s. The merged call halves it; the
+    300 s loop with a 20 s busy re-check when work appears divides by 2.5."""
+    global _BUSY
+    _BUSY = False
+    st = igpublish("poll")
     if not st.get("ok"):
-        log.warning("[tick] status call failed: %s", st)
+        log.warning("[tick] poll call failed: %s", st)
         return 0
+    due_list = st.get("due") or []
+    _BUSY = bool(due_list or st.get("probeRequested") or (st.get("credential") or {}).get("job"))
     # The bot's settings row is the only copy of our PUBLIC key. Publish it at
     # boot and re-publish on the first tick that finds it missing (a settings
     # reset, or a boot-time call that raced the endpoint deploy).
@@ -440,8 +457,13 @@ def one_tick() -> int:
         except Exception as e:
             log.warning("[tick] keypair republish error: %s", str(e)[:150])
     # Consume any Mini App credential handoff (works with the master switch off).
+    # The handoff rides the poll reply: no second manage/run per tick.
     try:
-        consume_pending_credentials()
+        cred_job = (st.get("credential") or {}).get("job") or None
+        if st.get("credential") is None and not cred_job:
+            consume_pending_credentials()          # old backend: separate call
+        elif cred_job:
+            consume_pending_credentials(cred_job)
     except Exception as e:
         log.warning("[tick] credential consume error: %s", str(e)[:200])
     # Handle a requested read-only probe.
@@ -457,19 +479,17 @@ def one_tick() -> int:
                   username=p.get("username"), detail=p.get("error") or "")
     if not st.get("master"):
         # Automation is off — but a one-shot owner approval is a different
-        # authorization. `due` returns only what the bot has already gated, so
-        # with the master off we take exactly the entries carrying an approval
-        # token and nothing else. Never flip the switch from here.
-        due = igpublish("due")
-        one = [d for d in (due.get("due") or []) if d.get("approvalToken")]
+        # authorization. The poll's due list carries only what the bot has
+        # already gated, so with the master off we take exactly the entries
+        # carrying an approval token and nothing else. Never flip the switch.
+        one = [d for d in due_list if d.get("approvalToken")]
         if not one:
             return 0
         log.info("[tick] master off — %d one-shot approval(s)", len(one))
         return _run_due(one)
-    due = igpublish("due")
-    if not due.get("due"):
+    if not due_list:
         return 0   # nothing due (auto off or no scheduled time reached)
-    return _run_due(due["due"])
+    return _run_due(due_list)
 
 
 def _run_due(due: list) -> int:
@@ -641,10 +661,15 @@ def _save_settings(cl) -> None:
         log.warning("[cred] could not save device settings: %s", str(e)[:120])
 
 
-def consume_pending_credentials() -> None:
-    """Pull at most one pending Mini App handoff, decrypt it locally, log in,
-    persist the encrypted session jar, report login_done. The bot flips the row
-    pending→consumed atomically, so a replayed call can never re-serve it.
+def consume_pending_credentials(job=None) -> None:
+    """Decrypt one Mini App handoff, log in, persist the session, report.
+    The bot flips the row pending→consumed atomically, so a replayed call can
+    never re-serve it.
+
+    `job` comes from the merged `poll` reply: the claim used to be a SECOND
+    manage/run per tick (~75 KB of module sources every 300 s for the common
+    "nothing waiting" case). The legacy `consume_credential` call stays for an
+    old backend during a rolling deploy.
 
     A handoff carrying `resume:true` is NOT a new login: it is the code for the
     login already parked in `_PENDING`, so the owner never re-submits the
@@ -653,12 +678,13 @@ def consume_pending_credentials() -> None:
         sys.path.insert(0, str(_IGPUB.parent))
     from ig_publisher import credgen
 
-    try:
-        r = igpublish("consume_credential")
-    except Exception as e:
-        log.warning("[cred] consume_credential failed: %s", str(e)[:150])
-        return
-    job = r.get("job")
+    if job is None:
+        try:
+            r = igpublish("consume_credential")
+        except Exception as e:
+            log.warning("[cred] consume_credential failed: %s", str(e)[:150])
+            return
+        job = r.get("job")
     if not job:
         return
     job_id = job.get("jobId")
@@ -1062,7 +1088,7 @@ def main() -> int:
     while not stop["f"]:
         try:
             n = one_tick()
-            log.info("[igrunner] tick done: %d confirmed, idling %ss", n, LOOP_S)
+            log.info("[igrunner] tick done: %d confirmed, next poll in %ss", n, BUSY_S if _BUSY else LOOP_S)
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace")[:200]
             log.warning("[igrunner] HTTP %s: %s — backing off 30s", e.code, body)
@@ -1070,7 +1096,12 @@ def main() -> int:
             continue
         except Exception as e:
             log.warning("[igrunner] tick error: %s — idling", str(e)[:200])
-        for _ in range(LOOP_S):
+        # Idle wait: 300 s normally, BUSY_S right after a reply that showed
+        # work (a due post, a probe request, a Mini App handoff). The handoff
+        # TTL is 300 s, so without the busy path a submission landing just
+        # after a poll would sit a full idle interval before login starts.
+        wait_s = BUSY_S if _BUSY else LOOP_S
+        for _ in range(wait_s):
             if stop["f"]:
                 break
             time.sleep(1)
