@@ -766,7 +766,8 @@ def _login_thread(job_id, username, password, code, box, deadline) -> None:
         log.error("[cred] challenge rejected for @%s", username)
         _clear_pending(job_id)
         return
-    if state in ("challenge_2sv_incomplete", "challenge_redirect"):
+    if state in ("challenge_2sv_incomplete", "challenge_redirect",
+                 "challenge_confirm", "challenge_recovery"):
         # The challenge exists but the library CANNOT continue it headlessly
         # (no code-entry chain, or a native/Bloks redirect). Reporting that
         # explicitly is the honest answer — never "waiting for a code", never
@@ -868,28 +869,109 @@ def _single_caa_attempt(cl) -> None:
         pass
 
 
-def _caa_challenge_type(exc) -> str:
-    """Classify the challenge instagrapi's CAA outcome actually raised.
+# Allowlisted CAA marker/operation names. Only these fixed needles are ever
+# read out of the retained outcome and logged — never raw payload content.
+_ALLOWED_CAA_MARKERS = (
+    "authentication_confirmation",   # com.bloks.www.caa.ar.authentication_confirmation
+    "account_recovery",              # login_surface=account_recovery (issue #2881)
+    "CAA_LOGIN_FALLBACK",            # fallback_triggered state declaration
+    "two_step_verification",
+    "code_entry",
+)
 
-    Returns '' when there is no CAA evidence, otherwise:
-      'caa_2sv_incomplete' — a two-step-verification entrypoint was raised but
-                       the response carried no code_entry step. instagrapi
-                       CAN continue 2SV only through the code_entry chain
-                       (bloks_caa_resolve_two_step_verification); without it
-                       the challenge cannot be finished headlessly. This is
-                       what the host hit on 2026-12-02.
-      'caa_2sv'      — a 2SV context with the code-entry chain (the library
-                       can park it for an owner code).
-      'caa_redirect' — a Bloks/native redirect checkpoint the library refuses.
-      'caa_other'    — CAA produced no session for another reason.
-    The legacy message ('version out of date') is NOT the challenge type."""
+
+def _caa_outcome(exc):
+    """The retained CAA outcome dict, or None. Fallback path: 3.2.24 attaches
+    caa_initial_outcome; direct path: the fields are spread on the exception."""
     out = getattr(exc, "caa_initial_outcome", None)
+    if isinstance(out, dict):
+        return out
+    if getattr(exc, "result", None) is not None or getattr(exc, "two_step", None) is not None:
+        return {"result": getattr(exc, "result", None),
+                "two_step": getattr(exc, "two_step", None)}
+    return None
+
+
+def _caa_blob(exc):
+    out = _caa_outcome(exc)
     if not isinstance(out, dict):
         return ""
     try:
-        blob = json.dumps({"r": out.get("result"), "ts": out.get("two_step")})
+        return json.dumps({"r": out.get("result"), "ts": out.get("two_step")})
     except Exception:
         return ""
+
+
+def _walk_strings(obj, out) -> None:
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _walk_strings(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _walk_strings(v, out)
+
+
+def _find_key(obj, key):
+    """First value of `key` in nested dicts/JSON-encoded strings (the SDK's
+    own bloks lookup shape). None when absent."""
+    if isinstance(obj, dict):
+        if key in obj and obj[key]:
+            return obj[key]
+        for v in obj.values():
+            r = _find_key(v, key)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_key(v, key)
+            if r:
+                return r
+    elif isinstance(obj, str) and len(obj) < 10000 and key in obj:
+        try:
+            return _find_key(json.loads(obj), key)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _active_caa_challenge(out):
+    """Which allowlisted challenge is ACTIVE in this outcome, if any.
+
+    A name can appear as (a) the screen actually being executed — the
+    bloks_payload action, or an app id whose static params bind a literal
+    context_data (3.2.24's bloks_extract_context_data rule) — or (b) an
+    inert reference in the layout constants of some other screen (draft PR
+    #2982 reads referenced_apps and finds exactly these). Only (a) is a
+    challenge; (b) must never reach an owner-actionable state. account_recovery
+    is active only as a STRUCTURED login_surface value, never as a substring.
+    """
+    result = (out or {}).get("result") or {}
+    payload = (result.get("layout") or {}).get("bloks_payload") or {}
+    action = payload.get("action") or ""
+    if "authentication_confirmation" in action:
+        return "authentication_confirmation"
+    strings = []
+    _walk_strings(result, strings)
+    for s in strings:
+        if ("com.bloks.www.caa.ar.authentication_confirmation" in s
+                and "context_data" in s):
+            return "authentication_confirmation"
+    if _find_key(result, "login_surface") == "account_recovery":
+        return "account_recovery"
+    return ""
+
+
+def _caa_type_from_outcome(out) -> str:
+    if not isinstance(out, dict):
+        return ""
+    blob = json.dumps({"r": out.get("result"), "ts": out.get("two_step")})
+    active = _active_caa_challenge(out)
+    if active == "authentication_confirmation":
+        return "caa_auth_confirmation"
+    if active == "account_recovery":
+        return "caa_recovery"
     if "missing code_entry" in blob or "missing entrypoint" in blob:
         return "caa_2sv_incomplete"
     if "code_entry" in blob:
@@ -899,6 +981,76 @@ def _caa_challenge_type(exc) -> str:
     if "two_step_verification" in blob:
         return "caa_2sv_incomplete"
     return "caa_other"
+
+
+# The last CAA outcome seen BEFORE the legacy fallback overwrote the client
+# state, reduced to an allowlisted summary at observation time. Never raw
+# content: {"type": <category>, "markers": <allowlisted names>}. Cleared at
+# the start of every login attempt, so it can never leak across attempts.
+_CAA_LAST = {}
+
+
+def _caa_snapshot(outcome) -> None:
+    """Observe one bloks_caa_login outcome without adding a request. The
+    summary is computed and the raw payload dropped in the same line."""
+    try:
+        out = outcome if isinstance(outcome, dict) else {}
+        blob = json.dumps({"r": out.get("result"), "ts": out.get("two_step")})
+        _CAA_LAST.clear()
+        _CAA_LAST.update(
+            type=_caa_type_from_outcome(out),
+            markers=[m for m in _ALLOWED_CAA_MARKERS if m in blob])
+    except Exception:
+        _CAA_LAST.clear()
+
+
+def _wrap_caa_capture(cl) -> None:
+    """Wrap THIS client's bloks_caa_login so the pre-fallback outcome is
+    summarized as it is produced — the legacy fallback and its retry replace
+    last_response/last_json before the final exception exists."""
+    try:
+        orig = cl.bloks_caa_login
+    except AttributeError:
+        return
+    if getattr(orig, "_igwatch_captured", False):
+        return
+
+    def _captured(*a, **k):
+        out = orig(*a, **k)
+        _caa_snapshot(out)
+        return out
+    _captured._igwatch_captured = True
+    cl.bloks_caa_login = _captured
+
+
+def _caa_markers(exc) -> list:
+    """Which allowlisted operation/category names the retained outcome carries.
+    Names only — the response content itself is never logged or returned.
+    Falls back to the pre-fallback snapshot when the exception kept none."""
+    blob = _caa_blob(exc)
+    if blob:
+        return [m for m in _ALLOWED_CAA_MARKERS if m in blob]
+    return list(_CAA_LAST.get("markers") or [])
+
+
+def _caa_challenge_type(exc) -> str:
+    """Classify what the CAA outcome actually raised, by allowlisted markers.
+
+    Upstream record (instagrapi #2881, #2970, draft #2982): a CAA response
+    that ends without a session can be several very different states, and
+    the legacy `needs_upgrade` that follows HIDES which one ran:
+      'caa_auth_confirmation' — Instagram ACTIVELY wants the owner to confirm
+                       the login for an unbound device (the #2970 case).
+      'caa_recovery'  — the account must finish recovery in the app (#2881,
+                       the one case upstream REPORTED resolved).
+      'caa_2sv_incomplete' / 'caa_2sv' / 'caa_redirect' — as before.
+      'caa_other'     — no session, no recognized state.
+    A marker NAME that is only referenced in the layout (no bound
+    context_data / not the running action) is NOT a challenge and never
+    reaches these states.
+    """
+    t = _caa_type_from_outcome(_caa_outcome(exc))
+    return t or str(_CAA_LAST.get("type") or "")
 
 
 def _caa_two_step_evidence(exc) -> bool:
@@ -964,6 +1116,12 @@ def _do_login(username, password, code="", box=None, deadline=None):
     try:
         cl = _new_client()
         _single_caa_attempt(cl)
+        # Pre-fallback capture: the legacy fallback replaces last_response/
+        # last_json before the final error exists. Wrap the instance method so
+        # the first CAA outcome is summarized (allowlisted names only) at the
+        # moment it is produced — zero extra requests.
+        _CAA_LAST.clear()
+        _wrap_caa_capture(cl)
         cl.challenge_code_handler = _handler
         kwargs = {"username": username, "password": password, "relogin": False}
         if code:
@@ -1037,6 +1195,20 @@ def _do_login(username, password, code="", box=None, deadline=None):
         # too. Classify what CAA actually raised — a bare 2SV entrypoint is
         # NOT proof of a device approval prompt.
         ch = _caa_challenge_type(e)
+        markers = _caa_markers(e)
+        if markers or ch:
+            # Allowlisted names/categories only: makes the NEXT failure
+            # diagnosable without retaining the raw response anywhere.
+            log.warning("[cred] CAA outcome: %s; markers: %s",
+                        ch or "-", ", ".join(markers) or "-")
+        if ch == "caa_auth_confirmation":
+            return False, ("Instagram wants this login confirmed for an "
+                           "unfamiliar device. Open the Instagram app, confirm "
+                           "the sign-in prompt, then connect again"), "challenge_confirm"
+        if ch == "caa_recovery":
+            return False, ("Instagram has this account in a recovery flow. "
+                           "Finish the recovery in the Instagram app, then "
+                           "connect again"), "challenge_recovery"
         if ch == "caa_2sv_incomplete":
             return False, ("Instagram asked for two-step verification, but the "
                            "response has no code-entry step — the library cannot "
@@ -1081,6 +1253,13 @@ def main() -> int:
         # Keep the process alive so the owner sees a single clear log line
         # instead of a supervisor restart loop that re-runs pip every minute.
         log.error("[deps] bootstrap failed: %s — publisher degraded", str(e)[:200])
+    # Which instagrapi is ACTUALLY importable here — the requirements floor is
+    # not proof. One line, version only, so the deployed log answers it.
+    try:
+        import importlib.metadata as _md
+        log.info("[deps] instagrapi %s importable", _md.version("instagrapi"))
+    except Exception:
+        log.warning("[deps] instagrapi version unreadable")
     try:
         ensure_cred_keypair()
     except Exception as e:
