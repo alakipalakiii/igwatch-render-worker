@@ -476,7 +476,8 @@ def one_tick() -> int:
                  p["ok"], p["checkpoint"], p.get("username") or "-",
                  (p.get("error") or "")[:120])
         igpublish("probe_done", ok=p["ok"], checkpoint=p["checkpoint"],
-                  username=p.get("username"), detail=p.get("error") or "")
+                  username=p.get("username"), detail=p.get("error") or "",
+                  requestedAt=(st.get("probeRequested") or {}).get("at"))
     if not st.get("master"):
         # Automation is off — but a one-shot owner approval is a different
         # authorization. The poll's due list carries only what the bot has
@@ -696,7 +697,7 @@ def consume_pending_credentials(job=None) -> None:
         msg = str(e)[:200]
         log.error("[cred] decrypt failed for %s: %s", job_id, msg)
         igpublish("cred_state", jobId=job_id, state="failed", error=msg)
-        igpublish("login_done", ok=False, error=f"decrypt: {msg}")
+        igpublish("login_done", jobId=job_id, ok=False, error=f"decrypt: {msg}")
         return
 
     if cred.get("resume"):
@@ -738,7 +739,7 @@ def _login_thread(job_id, username, password, code, box, deadline) -> None:
     # "waiting for a code" forever and the form never comes back.
     report_id = box.get("reportJobId") or job_id
     if ok:
-        igpublish("login_done", ok=True, username=username)
+        igpublish("login_done", jobId=job_id, ok=True, username=username)
         log.info("[cred] login OK for @%s — jar written", username)
         _clear_pending(job_id)
         return
@@ -754,7 +755,7 @@ def _login_thread(job_id, username, password, code, box, deadline) -> None:
         return
     if state == "challenge_timeout":
         igpublish("cred_state", jobId=report_id, state="expired")
-        igpublish("login_done", ok=False, username=username, error=state)
+        igpublish("login_done", jobId=job_id, ok=False, username=username, error=state)
         log.error("[cred] challenge for @%s expired without a code", username)
         _clear_pending(job_id)
         return
@@ -762,7 +763,7 @@ def _login_thread(job_id, username, password, code, box, deadline) -> None:
         # A code arrived and Instagram refused it. Not a password problem, so
         # it must not surface as one.
         igpublish("cred_state", jobId=report_id, state="challenge_failed", error=err)
-        igpublish("login_done", ok=False, username=username, error=err)
+        igpublish("login_done", jobId=job_id, ok=False, username=username, error=err)
         log.error("[cred] challenge rejected for @%s", username)
         _clear_pending(job_id)
         return
@@ -773,12 +774,12 @@ def _login_thread(job_id, username, password, code, box, deadline) -> None:
         # explicitly is the honest answer — never "waiting for a code", never
         # a password error.
         igpublish("cred_state", jobId=report_id, state="challenge_unsupported", error=err)
-        igpublish("login_done", ok=False, username=username, error=err)
+        igpublish("login_done", jobId=job_id, ok=False, username=username, error=err)
         log.error("[cred] @%s: challenge not finishable here (%s)", username, state)
         _clear_pending(job_id)
         return
     igpublish("cred_state", jobId=report_id, state="failed", error=err)
-    igpublish("login_done", ok=False, username=username, error=err)
+    igpublish("login_done", jobId=job_id, ok=False, username=username, error=err)
     log.error("[cred] login FAILED @%s: %s", username, err)
     _clear_pending(job_id)
 
@@ -799,11 +800,11 @@ def _resume_login(job_id: str, code: str) -> None:
     if not kind:
         igpublish("cred_state", jobId=job_id, state="failed",
                   error="no login is waiting for a code")
-        igpublish("login_done", ok=False, error="no login is waiting for a code")
+        igpublish("login_done", jobId=job_id, ok=False, error="no login is waiting for a code")
         return
     if time.time() >= deadline:
         igpublish("cred_state", jobId=job_id, state="expired")
-        igpublish("login_done", ok=False, username=username, error="challenge window closed")
+        igpublish("login_done", jobId=job_id, ok=False, username=username, error="challenge window closed")
         _clear_pending(_PENDING.get("jobId") or job_id)
         return
     if kind == "2fa":
