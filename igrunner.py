@@ -356,8 +356,17 @@ def publish_one(post: dict, mode: str, as_reel: bool,
     log.info("[claim] intent #%s for post %s (%s, mode=%s)",
              intent["id"], post["id"], post.get("shortcode"), mode)
 
-    tmp = Path(tempfile.mkdtemp(prefix="igpub_",
-                                dir=os.environ.get("IG_TEMP_DIR", "/data/igwatch/tmp")))
+    # The crash before ANY Instagram call must never leave the intent parked as
+    # an unknown outcome: this try covers every step up to the first create.
+    # mkdtemp needs its base dir to exist (/data/igwatch/tmp was never created).
+    tmp_base = Path(os.environ.get("IG_TEMP_DIR", "/data/igwatch/tmp"))
+    try:
+        tmp_base.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix="igpub_", dir=str(tmp_base)))
+    except Exception as e:
+        igpublish("report", intentId=intent["id"], state="failed",
+                  error=f"tmp: {str(e)[:200]}")
+        return {"ok": False, "reason": str(e)[:200]}
     f = tmp / f"post_{post['id']}.mp4"
     try:
         download_media(post["transformedFileId"], f)
