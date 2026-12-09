@@ -347,6 +347,14 @@ def publish_one(post: dict, mode: str, as_reel: bool,
     from ig_publisher import publisher as igp
     from ig_publisher import session_store as ss
 
+    # FAIL-CLOSED SDK gate BEFORE the claim: an incompatible SDK must never
+    # consume an owner approval (that is how Post 24 lost a one-shot).
+    sdk_ok, sdk_why = igp.sdk_ready()
+    if not sdk_ok:
+        log.error("[claim] refusing post %s: incompatible SDK — %s",
+                  post["id"], sdk_why)
+        return {"ok": False, "reason": f"incompatible SDK: {sdk_why}"}
+
     claim = igpublish("claim", postId=post["id"], mode=mode, asReel=as_reel,
                       approvalToken=approval_token)
     if not claim.get("ok"):
@@ -386,6 +394,23 @@ def publish_one(post: dict, mode: str, as_reel: bool,
             log.warning("[media] cover fetch failed for post %s: %s",
                         post.get("shortcode"), str(e)[:120])
             thumb = None
+
+    # Integrity BEFORE upload: the bytes must be exactly the artifact the
+    # owner approved. The one-shot binds sha256 at approval time and claim
+    # carries it back on the intent; a mismatch is a hard pre-upload stop.
+    expected_sha = (intent.get("sha256") or post.get("sha256") or "").lower()
+    if expected_sha:
+        import hashlib
+        got = hashlib.sha256(f.read_bytes()).hexdigest()
+        if got != expected_sha:
+            igpublish("report", intentId=intent["id"], state="failed",
+                      error=f"sha256 mismatch: got {got[:12]}… want {expected_sha[:12]}…")
+            log.error("[media] post %s sha256 mismatch — refusing upload",
+                      post.get("shortcode"))
+            return {"ok": False, "reason": "sha256 mismatch"}
+    else:
+        log.warning("[media] post %s: no approved sha256 — upload proceeds "
+                    "without a byte-level check", post.get("shortcode"))
 
     # Validate the bytes we actually hold BEFORE the gated create call, and log
     # what Instagram will do with this ratio. Adds one ffprobe on a path that

@@ -95,13 +95,14 @@ def _master_switch() -> bool:
 
 # ---- SDK compatibility (checked at boot, before any approval is consumed) --
 
-REQUIRED_CLIENT_METHODS = ("clip_upload", "photo_upload", "private_request")
+REQUIRED_CLIENT_METHODS = ("clip_upload", "video_upload", "photo_upload", "private_request")
 REQUIRED_SDK = "3.2.24"
 
 
 def verify_sdk(client=None) -> list:
     """Return a list of incompatibilities; empty means the pipeline can run.
-    Called at worker startup so a wrong SDK is found BEFORE an approval."""
+    Consulted through sdk_ready(), which is a FAIL-CLOSED gate in the worker:
+    an incompatible SDK refuses the publish BEFORE the intent is claimed."""
     problems = []
     try:
         import importlib.metadata as md
@@ -119,6 +120,14 @@ def verify_sdk(client=None) -> list:
     except Exception as e:
         problems.append(f"instagrapi import failed: {str(e)[:80]}")
     return problems
+
+
+def sdk_ready() -> tuple:
+    """(ready, why). FAIL-CLOSED: any problem refuses publication. Recomputed
+    per call — a cached verdict goes stale the moment sys.path or the
+    installed SDK changes (and a poisoned cache must never un-gate a publish)."""
+    problems = verify_sdk()
+    return (not problems, "; ".join(problems))
 
 
 def _media_ids(media) -> tuple:
@@ -154,6 +163,9 @@ class DirectInstagramPublisher:
             return False, "pending checkpoint — refresh session jar first"
         if self._client is None:
             return False, "no client (session not loaded)"
+        ok, why = sdk_ready()
+        if not ok:
+            return False, f"incompatible SDK — {why}"
         return True, ""
 
     # ---- publish photo -----------------------------------------------
@@ -189,8 +201,22 @@ class DirectInstagramPublisher:
         chk = pre_check(video_path, as_reel=as_reel)
         if not chk.ok:
             return PublishOutcome.bad(f"media_rejected: {chk.reason} — {chk.detail}")
+        self._configure_started = False
         try:
             if as_reel:
+                # Phase marker: once the SDK reaches clip_configure, ANY
+                # unclassified error may mean the create was accepted — such
+                # errors must park as publish_unknown, never as retryable.
+                orig_conf = getattr(self._client, "clip_configure", None)
+                if callable(orig_conf) and not getattr(orig_conf, "_igwatch_phase", False):
+                    def _conf(*a, **k):
+                        self._configure_started = True
+                        return orig_conf(*a, **k)
+                    _conf._igwatch_phase = True
+                    try:
+                        self._client.clip_configure = _conf
+                    except Exception:
+                        pass
                 res = self._client.clip_upload(video_path, caption,
                                                thumbnail=thumbnail_path)
             else:
@@ -206,18 +232,20 @@ class DirectInstagramPublisher:
         except CheckpointRequired:
             raise
         except Exception as exc:
-            return _classify_error(exc)
+            return _classify_error(exc, configure_started=self._configure_started)
 
 
 # ---- error classification --------------------------------------------
 
-def _classify_error(exc: Exception) -> PublishOutcome:
+def _classify_error(exc: Exception, configure_started: bool = False) -> PublishOutcome:
     """Map an instagrapi / requests exception to failed vs ambiguous.
 
     failed     — the server definitively refused (bad file, 4xx) or the
                  failure provably happened before any upload began.
     ambiguous  — the request may have reached Instagram (timeout, 5xx,
-                 connection loss, needs_upgrade, transcode timeout).
+                 connection loss, needs_upgrade, transcode timeout), or the
+                 configure phase had begun when an unclassified error hit —
+                 after that marker, the create may exist server-side.
     """
     name = type(exc).__name__
     msg = str(exc)
@@ -232,7 +260,7 @@ def _classify_error(exc: Exception) -> PublishOutcome:
     # pending (unconfigured) upload, but no Reel was created. Still safe to
     # call "failed" ONLY for validation errors that never create a media:
     # ClipNotUpload on the upload stages, and media_rejected pre-checks.
-    if name == "ClipNotUpload" and "rupload_upload" in msg:
+    if name == "ClipNotUpload" and not configure_started and "rupload_upload" in msg:
         # The video-data POST itself failed: Instagram may have partial bytes,
         # but a Reel requires a configure call; we never made one.
         return PublishOutcome.bad(f"upload_refused: {msg[:180]}")
@@ -251,6 +279,10 @@ def _classify_error(exc: Exception) -> PublishOutcome:
             or "connection" in low or "reset" in low \
             or "incompleteread" in low.replace(" ", ""):
         return PublishOutcome.unknown(f"transient: {msg[:180]}")
+    if configure_started:
+        # Unclassified error after configure began: the create may have
+        # landed. Never a retryable failure.
+        return PublishOutcome.unknown(f"post_configure_uncertain: {name}: {msg[:160]}")
     return PublishOutcome.bad(f"{name}: {msg[:180]}")
 
 
@@ -258,8 +290,13 @@ def _classify_error(exc: Exception) -> PublishOutcome:
 
 def harden_client(cl) -> None:
     """No SDK-side HTTP retries and no interactive challenge flow for the
-    publish path. Same-upload_id configure continuations remain inside
-    clip_upload and are the ONLY allowed re-sends."""
+    publish path, plus NO ambiguous re-POSTs: 3.2.24's private_request()
+    re-sends once on ClientRequestTimeout / ClientIncompleteReadError — a lost
+    configure RESPONSE would fire a second POST. Same upload_id does NOT make
+    that idempotent, so this instance gets a single-attempt private_request.
+    The only allowed continuation stays clip_upload's own 202 "Transcode not
+    finished yet" loop (explicit server confirmation, same upload_id)."""
+    import types as _types
     try:
         cl.with_challenge_flow = False
     except Exception:
@@ -268,8 +305,40 @@ def harden_client(cl) -> None:
         from requests.adapters import HTTPAdapter
         cl.private.mount("https://", HTTPAdapter(max_retries=0))
         cl.private.mount("http://", HTTPAdapter(max_retries=0))
+        cl.private.mount("https://", HTTPAdapter(max_retries=0))
     except Exception as e:
         log.warning("could not install no-retry adapter: %s", str(e)[:120])
+
+    def private_request(self, endpoint, data=None, params=None, login=False,
+                        with_signature=True, headers=None, extra_sig=None,
+                        domain=None):
+        from instagrapi.exceptions import (ChallengeRequired,
+                                           ClientIncompleteReadError,
+                                           ClientRequestTimeout)
+        if self.authorization:
+            headers = dict(headers or {})
+            headers.setdefault("Authorization", self.authorization)
+        if self.delay_range:
+            import random, time as _t
+            lo, hi = self.delay_range
+            _t.sleep(random.uniform(lo, hi))
+        self.private_requests_count += 1
+        try:
+            return self._send_private_request(
+                endpoint, data=data, params=params, login=login,
+                with_signature=with_signature, headers=headers,
+                extra_sig=extra_sig, domain=domain)
+        except (ClientRequestTimeout, ClientIncompleteReadError):
+            # A second POST could duplicate the write — never re-send.
+            raise
+        except ChallengeRequired:
+            # No interactive challenge flow on the publish path.
+            raise
+
+    try:
+        cl.private_request = _types.MethodType(private_request, cl)
+    except Exception as e:
+        log.warning("could not install single-attempt private_request: %s", str(e)[:120])
 
 
 # ---- dry-run helper (dryrun.py keeps this importable) ------------------
