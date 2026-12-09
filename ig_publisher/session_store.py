@@ -197,6 +197,9 @@ def load_session(jar_path: str | None = None,
     cookies = decrypt_jar(jar_path)
 
     cl = Client()
+    # The publish path never lets the SDK auto-resolve a challenge and never
+    # lets it silently re-POST: see publisher.harden_client (called by the
+    # igrunner right after load_session, before the one authorized upload).
     if hasattr(cl, "delay_manager"):
         # Removed in instagrapi 3.2.x — its absence must not kill the probe.
         cl.delay_manager.max_delay = 30

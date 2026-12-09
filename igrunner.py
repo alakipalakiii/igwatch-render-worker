@@ -375,6 +375,18 @@ def publish_one(post: dict, mode: str, as_reel: bool,
                   error=f"download: {str(e)[:200]}")
         return {"ok": False, "reason": str(e)[:200]}
 
+    # The approved cover: the stored Telegram thumbnail of the final render.
+    # Optional — a cover fetch failure falls back to SDK thumbnail generation.
+    thumb = None
+    if post.get("thumbFileId"):
+        try:
+            thumb = tmp / f"post_{post['id']}.jpg"
+            download_media(post["thumbFileId"], thumb)
+        except Exception as e:
+            log.warning("[media] cover fetch failed for post %s: %s",
+                        post.get("shortcode"), str(e)[:120])
+            thumb = None
+
     # Validate the bytes we actually hold BEFORE the gated create call, and log
     # what Instagram will do with this ratio. Adds one ffprobe on a path that
     # is already downloading a whole Reel; the alternative is discovering a
@@ -397,6 +409,9 @@ def publish_one(post: dict, mode: str, as_reel: bool,
 
     try:
         cl = ss.load_session(JAR, username=os.environ.get("IG_USERNAME") or None)
+        # Zero SDK-side HTTP retries; clip_upload's same-upload_id configure
+        # continuations are the only re-sends allowed.
+        igp.harden_client(cl)
         # $IG_MASTER_SWITCH is the automation switch and stays off. A manual
         # Reel carries its own single-post approval, which the bot has already
         # verified and burned in `claim` above — so this one publish is
@@ -409,7 +424,8 @@ def publish_one(post: dict, mode: str, as_reel: bool,
                       error=f"gate: {why}")
             return {"ok": False, "reason": f"gate: {why}"}
         out = pub.publish_video(str(f), caption=intent.get("caption") or "",
-                                as_reel=as_reel)
+                                as_reel=as_reel,
+                                thumbnail_path=str(thumb) if thumb else None)
     except igp.CheckpointRequired as e:
         igpublish("report", intentId=intent["id"], state="checkpoint",
                   error=str(e)[:200])
@@ -422,7 +438,8 @@ def publish_one(post: dict, mode: str, as_reel: bool,
             pass
 
     if out.confirmed:
-        permalink = f"https://www.instagram.com/reel/{out.media_id}/"
+        # Media.code is the Reel shortcode; Media.pk is the numeric media id.
+        permalink = f"https://www.instagram.com/reel/{out.code or out.media_id}/"
         igpublish("report", intentId=intent["id"], state="confirmed",
                   mediaId=out.media_id, permalink=permalink)
         log.info("[publish] CONFIRMED post %s → %s",
@@ -1270,6 +1287,18 @@ def main() -> int:
         log.info("[deps] instagrapi %s importable", _md.version("instagrapi"))
     except Exception:
         log.warning("[deps] instagrapi version unreadable")
+    # SDK compatibility, BEFORE any approval can be consumed: a missing
+    # clip_upload/photo_upload or an unexpected version would otherwise be
+    # discovered only after a claim (that is how Post 24 hit create_video).
+    try:
+        from ig_publisher.publisher import verify_sdk
+        _problems = verify_sdk()
+        if _problems:
+            log.error("[deps] publisher SDK INCOMPATIBLE: %s", "; ".join(_problems))
+        else:
+            log.info("[deps] publisher SDK compatible (instagrapi 3.2.24 API)")
+    except Exception as e:
+        log.error("[deps] publisher SDK check failed: %s", str(e)[:160])
     try:
         ensure_cred_keypair()
     except Exception as e:

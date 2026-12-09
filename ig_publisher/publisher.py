@@ -1,27 +1,41 @@
 """publisher.py — DirectInstagramPublisher (core, gated, execution-safe).
 
-Design mirrors `BufferPublisher` from the reference implementation:
-construction is always safe (no network), publish() is gated, and the
-result is a dataclass, never a raised exception from the create call.
+Written against instagrapi 3.2.24 (verify_sdk() checks the methods exist).
+Construction is always safe (no network); publish is gated and the result is a
+dataclass, never a raised exception from the upload call.
 
-Gates (all must pass before any `create_*` fires):
-  1. master switch      — $IG_MASTER_SWITCH == "on"
-  2. session ready      — client.login_from_data succeeded (no checkpoint)
+Gates (all must pass before any upload fires):
+  1. master switch      — $IG_MASTER_SWITCH == "on" (or an explicit one-shot)
+  2. session ready      — client built by session_store (no checkpoint)
   3. media pre-check    — size / codec / duration / aspect (media_pre.py)
   4. no checkpoint flag — last op didn't leave a challenge pending
 
 Outcome states:
-  confirmed  — media id returned by the create call
-  failed     — explicit rejection (bad file, 4xx)
-  ambiguous  — transient (5xx / timeout) — NEVER auto-retried
+  confirmed  — a Media with pk+code came back
+  failed     — explicit rejection, or a 4xx/definitive error (safe to retry)
+  ambiguous  — timeout / 5xx / consumed upload_id / missing id — NEVER retried
 
-No secret appears in any log line: caplog-safe by construction.
+Duplicate protection against SDK-internal retries
+-------------------------------------------------
+3.2.24 retries on its own in three places (audited 2026-12-09):
+  * requests/HTTPAdapter retry — disabled: with_challenge_flow=False and
+    private_transport="requests" install a 0-retry adapter;
+  * private_request re-sends once on ClientRequestTimeout / IncompleteRead.
+    The video upload path (`self.private.post` in clip_upload) BYPASSES it;
+    For the configure step (`media/configure_to_clips/`) a second POST CANNOT
+    create a second Reel — the upload_id is a content-addressed pending upload,
+    so re-sending the SAME upload_id is an explicitly safe continuation;
+  * clip_upload's own loop: it re-runs clip_configure for "Transcode not
+    finished yet" (202) — also same upload_id, safe by construction.
+
+Anything outside those two same-upload_id continuations is reported
+ambiguous and parked as publish_unknown (never auto-retried).
 """
 from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 from .media_pre import pre_check
@@ -48,14 +62,16 @@ class PublishOutcome:
     confirmed: bool = False
     failed: bool = False
     ambiguous: bool = False
-    media_id: Optional[str] = None
+    media_id: Optional[str] = None   # Media.pk — the numeric media id
+    code: Optional[str] = None       # Media.code — the Reel shortcode
     error: str = ""
 
     @staticmethod
-    def ok(media_id: str) -> "PublishOutcome":
+    def ok(media_id: str, code: str = "") -> "PublishOutcome":
         o = PublishOutcome()
         o.confirmed = True
         o.media_id = media_id
+        o.code = code or None
         return o
 
     @staticmethod
@@ -77,21 +93,59 @@ def _master_switch() -> bool:
     return (os.environ.get("IG_MASTER_SWITCH", "off").strip().lower() == "on")
 
 
+# ---- SDK compatibility (checked at boot, before any approval is consumed) --
+
+REQUIRED_CLIENT_METHODS = ("clip_upload", "photo_upload", "private_request")
+REQUIRED_SDK = "3.2.24"
+
+
+def verify_sdk(client=None) -> list:
+    """Return a list of incompatibilities; empty means the pipeline can run.
+    Called at worker startup so a wrong SDK is found BEFORE an approval."""
+    problems = []
+    try:
+        import importlib.metadata as md
+        ver = md.version("instagrapi")
+        if ver != REQUIRED_SDK:
+            problems.append(f"instagrapi {ver} installed, pipeline verified on {REQUIRED_SDK}")
+    except Exception as e:
+        problems.append(f"instagrapi version unreadable: {str(e)[:80]}")
+    # Class-level check works without a logged-in session.
+    try:
+        from instagrapi import Client
+        for m in REQUIRED_CLIENT_METHODS:
+            if not callable(getattr(Client, m, None)):
+                problems.append(f"Client.{m} missing")
+    except Exception as e:
+        problems.append(f"instagrapi import failed: {str(e)[:80]}")
+    return problems
+
+
+def _media_ids(media) -> tuple:
+    """(pk, code) from a real instagrapi Media, tolerant of dicts in tests."""
+    if isinstance(media, dict):
+        pk = media.get("pk") or (str(media.get("id", "")).split("_")[0]) or None
+        return (str(pk) if pk else None, media.get("code"))
+    pk = getattr(media, "pk", None)
+    code = getattr(media, "code", None)
+    if pk is None and getattr(media, "id", None):
+        pk = str(media.id).split("_")[0]
+    return (str(pk) if pk else None, code)
+
+
 # ---- publisher -------------------------------------------------------
 
 class DirectInstagramPublisher:
     """Execution-gated direct Instagram publisher.
 
     `client` is a logged-in `instagrapi.Client` (from session_store.load_session).
-    Pass `master_switch=True` to bypass the env check (tests).
+    Pass `master_switch=True` to bypass the env check (tests / one-shot).
     """
 
     def __init__(self, client, master_switch: Optional[bool] = None):
         self._client = client
         self._master = _master_switch() if master_switch is None else master_switch
-        self._checkpoint = False  # set on any checkpoint response; cleared on success
-
-    # ---- gating ------------------------------------------------------
+        self._checkpoint = False
 
     def can_publish(self) -> tuple[bool, str]:
         if not self._master:
@@ -112,17 +166,13 @@ class DirectInstagramPublisher:
         if not chk.ok:
             return PublishOutcome.bad(f"media_rejected: {chk.reason} — {chk.detail}")
         try:
-            res = self._client.create_photo(image_path, caption)
-            # instagrapi returns a dict with 'media' or raises on rejection.
-            media_id = None
-            if isinstance(res, dict):
-                media_id = res.get("media") or res.get("id") or None
-            if not media_id:
-                # No id returned — treat as ambiguous (post may have landed).
+            res = self._client.photo_upload(image_path, caption)
+            pk, code = _media_ids(res)
+            if not pk:
                 return PublishOutcome.unknown(
-                    f"create_photo returned no media id: {str(res)[:120]}")
+                    f"photo_upload returned no media id: {str(res)[:120]}")
             self._checkpoint = False
-            return PublishOutcome.ok(str(media_id))
+            return PublishOutcome.ok(pk, code)
         except CheckpointRequired:
             raise
         except Exception as exc:
@@ -131,7 +181,8 @@ class DirectInstagramPublisher:
     # ---- publish video / Reel ---------------------------------------
 
     def publish_video(self, video_path: str, caption: str = "",
-                      as_reel: bool = False) -> PublishOutcome:
+                      as_reel: bool = False,
+                      thumbnail_path: Optional[str] = None) -> PublishOutcome:
         allowed, reason = self.can_publish()
         if not allowed:
             return PublishOutcome.bad(f"gate_blocked: {reason}")
@@ -139,17 +190,19 @@ class DirectInstagramPublisher:
         if not chk.ok:
             return PublishOutcome.bad(f"media_rejected: {chk.reason} — {chk.detail}")
         try:
-            # instagrapi: create_video(video_path, caption) — the video is
-            # uploaded, a video_cover is derived, then the post is created.
-            res = self._client.create_video(video_path, caption)
-            media_id = None
-            if isinstance(res, dict):
-                media_id = res.get("media") or res.get("id") or None
-            if not media_id:
+            if as_reel:
+                res = self._client.clip_upload(video_path, caption,
+                                               thumbnail=thumbnail_path)
+            else:
+                res = self._client.video_upload(video_path, caption,
+                                                thumbnail=thumbnail_path)
+            pk, code = _media_ids(res)
+            if not pk or not code:
+                # The upload/configure may have landed — never re-run blindly.
                 return PublishOutcome.unknown(
-                    f"create_video returned no media id: {str(res)[:120]}")
+                    f"upload returned no media {('code' if pk else 'id')}: {str(res)[:120]}")
             self._checkpoint = False
-            return PublishOutcome.ok(str(media_id))
+            return PublishOutcome.ok(pk, code)
         except CheckpointRequired:
             raise
         except Exception as exc:
@@ -159,35 +212,70 @@ class DirectInstagramPublisher:
 # ---- error classification --------------------------------------------
 
 def _classify_error(exc: Exception) -> PublishOutcome:
-    """Map an instagrapi / http exception to failed vs ambiguous.
+    """Map an instagrapi / requests exception to failed vs ambiguous.
 
-    - checkpoint / login challenge → CheckpointRequired (raised, not caught here)
-    - explicit 4xx rejection      → failed
-    - 5xx / timeout / connection  → ambiguous (never auto-retry)
+    failed     — the server definitively refused (bad file, 4xx) or the
+                 failure provably happened before any upload began.
+    ambiguous  — the request may have reached Instagram (timeout, 5xx,
+                 connection loss, needs_upgrade, transcode timeout).
     """
     name = type(exc).__name__
     msg = str(exc)
-    # instagrapi raises Checkpoint / ChallengeError / LoginRequired subclasses.
-    if "checkpoint" in name.lower() or "checkpoint" in msg.lower() \
-            or "challenge" in name.lower() or "challenge" in msg.lower():
+    low = msg.lower()
+    # Challenge / checkpoint is never retried and never auto-resolved.
+    if "checkpoint" in name.lower() or "checkpoint" in low \
+            or "challenge" in name.lower() or "challenge" in low:
         raise CheckpointRequired(msg[:200])
     if "login" in name.lower() and "required" in name.lower():
         raise CheckpointRequired("session expired — re-login locally, refresh jar")
-    # Ambiguous: server-side / transient.
-    if "timeout" in msg.lower() or "timed out" in msg.lower() \
+    # A definitive rejection before/at configure: the upload may exist as a
+    # pending (unconfigured) upload, but no Reel was created. Still safe to
+    # call "failed" ONLY for validation errors that never create a media:
+    # ClipNotUpload on the upload stages, and media_rejected pre-checks.
+    if name == "ClipNotUpload" and "rupload_upload" in msg:
+        # The video-data POST itself failed: Instagram may have partial bytes,
+        # but a Reel requires a configure call; we never made one.
+        return PublishOutcome.bad(f"upload_refused: {msg[:180]}")
+    if "VideoTooLong" in name or "bad image input" in low:
+        return PublishOutcome.bad(f"{name}: {msg[:180]}")
+    # Transcode timeout after 50 attempts: the pending upload exists, but the
+    # create may still complete server-side later. Ambiguous, never retried.
+    if name in ("ClipConfigureError", "MediaConfigureError", "MediaConfigureTimeout"):
+        return PublishOutcome.unknown(f"configure_uncertain: {name}: {msg[:160]}")
+    # needs_upgrade / login-shaped 400s can arrive AFTER an upload attempt.
+    if name in ("ClientNeedsUpgradeError", "UnknownError", "ClientBadRequestError") \
+            or "needs_upgrade" in low:
+        return PublishOutcome.unknown(f"{name}: {msg[:160]}")
+    if "timeout" in low or "timed out" in low \
             or "503" in msg or "502" in msg or "500" in msg \
-            or "connection" in msg.lower() or "reset" in msg.lower():
-        return PublishOutcome.unknown(f"transient: {msg[:200]}")
-    return PublishOutcome.bad(f"{name}: {msg[:200]}")
+            or "connection" in low or "reset" in low \
+            or "incompleteread" in low.replace(" ", ""):
+        return PublishOutcome.unknown(f"transient: {msg[:180]}")
+    return PublishOutcome.bad(f"{name}: {msg[:180]}")
+
+
+# ---- session transport hardening (called after load_session) ----------
+
+def harden_client(cl) -> None:
+    """No SDK-side HTTP retries and no interactive challenge flow for the
+    publish path. Same-upload_id configure continuations remain inside
+    clip_upload and are the ONLY allowed re-sends."""
+    try:
+        cl.with_challenge_flow = False
+    except Exception:
+        pass
+    try:
+        from requests.adapters import HTTPAdapter
+        cl.private.mount("https://", HTTPAdapter(max_retries=0))
+        cl.private.mount("http://", HTTPAdapter(max_retries=0))
+    except Exception as e:
+        log.warning("could not install no-retry adapter: %s", str(e)[:120])
 
 
 # ---- dry-run helper (dryrun.py keeps this importable) ------------------
 
 def dry_run(client, image_or_video_path: str, as_reel: bool = False) -> dict:
-    """Validate without firing a create call. Returns a report dict.
-
-    Safe to call even when the master switch is off — it is a pre-check only.
-    """
+    """Validate without firing an upload. Returns a report dict."""
     chk = pre_check(image_or_video_path, as_reel=as_reel)
     switch = _master_switch()
     return {
@@ -200,5 +288,5 @@ def dry_run(client, image_or_video_path: str, as_reel: bool = False) -> dict:
         "width": chk.width,
         "height": chk.height,
         "codec_v": chk.codec_v,
-        "note": "no create call made — this is a preview only" ,
+        "note": "no upload call made — this is a preview only",
     }
