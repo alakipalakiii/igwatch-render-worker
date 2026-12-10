@@ -64,14 +64,16 @@ class PublishOutcome:
     ambiguous: bool = False
     media_id: Optional[str] = None   # Media.pk — the numeric media id
     code: Optional[str] = None       # Media.code — the Reel shortcode
+    caption_text: Optional[str] = None  # what Instagram reports it accepted
     error: str = ""
 
     @staticmethod
-    def ok(media_id: str, code: str = "") -> "PublishOutcome":
+    def ok(media_id: str, code: str = "", caption_text: Optional[str] = None) -> "PublishOutcome":
         o = PublishOutcome()
         o.confirmed = True
         o.media_id = media_id
         o.code = code or None
+        o.caption_text = caption_text
         return o
 
     @staticmethod
@@ -242,7 +244,7 @@ class DirectInstagramPublisher:
                 return PublishOutcome.unknown(
                     f"upload returned no media {('code' if pk else 'id')}: {str(res)[:120]}")
             self._checkpoint = False
-            return PublishOutcome.ok(pk, code)
+            return PublishOutcome.ok(pk, code, getattr(res, "caption_text", None))
         except CheckpointRequired:
             raise
         except Exception as exc:

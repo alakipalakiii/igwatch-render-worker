@@ -510,12 +510,25 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
     if out.confirmed:
         # Media.code is the Reel shortcode; Media.pk is the numeric media id.
         permalink = f"https://www.instagram.com/reel/{out.code or out.media_id}/"
+        # Read-back: what Instagram reports it accepted, against the approved
+        # snapshot. A mismatch is reported, never retried (the Reel exists).
+        approved_cap = intent.get("caption")
+        accepted = getattr(out, "caption_text", None)
+        cap_note = ""
+        if approved_cap is not None and accepted is not None \
+                and str(accepted) != str(approved_cap):
+            cap_note = "caption mismatch: Instagram accepted different text"
+            log.error("[publish] post %s CAPTION MISMATCH — approved %d chars, "
+                      "accepted %d chars", post.get("shortcode"),
+                      len(str(approved_cap)), len(str(accepted)))
         igpublish("report", intentId=intent["id"], state="confirmed",
-                  mediaId=out.media_id, permalink=permalink)
+                  mediaId=out.media_id, permalink=permalink,
+                  error=cap_note)
         log.info("[publish] CONFIRMED post %s → %s",
                  post.get("shortcode"), permalink)
         return {"ok": True, "state": "confirmed",
-                "media_id": out.media_id, "permalink": permalink}
+                "media_id": out.media_id, "permalink": permalink,
+                "caption_match": not cap_note}
     if out.ambiguous:
         igpublish("report", intentId=intent["id"], state="publish_unknown",
                   error=out.error[:200])
