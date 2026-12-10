@@ -51,6 +51,7 @@ import logging
 import os
 import posixpath
 import re
+import shutil
 import signal
 import sys
 import tempfile
@@ -345,7 +346,6 @@ def publish_one(post: dict, mode: str, as_reel: bool,
     if str(_IGPUB.parent) not in sys.path:
         sys.path.insert(0, str(_IGPUB.parent))
     from ig_publisher import publisher as igp
-    from ig_publisher import session_store as ss
 
     # FAIL-CLOSED SDK gate BEFORE the claim: an incompatible SDK must never
     # consume an owner approval (that is how Post 24 lost a one-shot).
@@ -375,6 +375,19 @@ def publish_one(post: dict, mode: str, as_reel: bool,
         igpublish("report", intentId=intent["id"], state="failed",
                   error=f"tmp: {str(e)[:200]}")
         return {"ok": False, "reason": str(e)[:200]}
+    try:
+        return _publish_in_tmp(post, intent, tmp, mode, as_reel, approval_token)
+    finally:
+        # Every outcome — success, failure, exception — removes the temp dir.
+        # The 3 GB /data disk is small and a leaked 17 MB Reel adds up.
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
+                    as_reel: bool, approval_token: str | None = None) -> dict:
+    """The body of one publish attempt, inside the temp dir it owns."""
+    from ig_publisher import publisher as igp
+    from ig_publisher import session_store as ss
     f = tmp / f"post_{post['id']}.mp4"
     try:
         download_media(post["transformedFileId"], f)
@@ -383,34 +396,66 @@ def publish_one(post: dict, mode: str, as_reel: bool,
                   error=f"download: {str(e)[:200]}")
         return {"ok": False, "reason": str(e)[:200]}
 
-    # The approved cover: the stored Telegram thumbnail of the final render.
-    # Optional — a cover fetch failure falls back to SDK thumbnail generation.
+    # The cover: the stored Telegram thumbnail of the final render, or a JPEG
+    # rendered from the video by the EXISTING ffmpeg. The SDK cannot make a
+    # thumbnail here (its generator needs MoviePy, which is not installed on
+    # the Free plan and is deliberately not added), so clip_upload must NEVER
+    # be called with thumbnail=None.
+    from ig_publisher.media_pre import validate_cover, make_cover
     thumb = None
+    cover_detail = ""
     if post.get("thumbFileId"):
+        cand = tmp / f"post_{post['id']}.jpg"
         try:
-            thumb = tmp / f"post_{post['id']}.jpg"
-            download_media(post["thumbFileId"], thumb)
+            download_media(post["thumbFileId"], cand)
+            v = validate_cover(str(cand))
+            if v.ok:
+                thumb = cand
+            else:
+                cover_detail = v.detail or v.reason
+                log.warning("[media] stored cover invalid for post %s: %s",
+                            post.get("shortcode"), cover_detail)
+                cand.unlink(missing_ok=True)
         except Exception as e:
+            cover_detail = str(e)[:120]
             log.warning("[media] cover fetch failed for post %s: %s",
-                        post.get("shortcode"), str(e)[:120])
-            thumb = None
+                        post.get("shortcode"), cover_detail)
+    if thumb is None:
+        cand = tmp / f"post_{post['id']}_cover.jpg"
+        mk = make_cover(str(f), str(cand))
+        if mk.ok:
+            thumb = cand
+        else:
+            cover_detail = f"{mk.reason}: {mk.detail}"
+    if thumb is None:
+        igpublish("report", intentId=intent["id"], state="failed",
+                  error=f"cover_unavailable: {cover_detail}"[:200])
+        log.error("[media] post %s: no usable cover — refusing upload (%s)",
+                  post.get("shortcode"), cover_detail)
+        return {"ok": False, "reason": f"cover_unavailable: {cover_detail}"}
+    log.info("[media] post %s: cover ready (%s)",
+             post.get("shortcode"), "telegram" if post.get("thumbFileId")
+             and thumb.name.endswith(f"post_{post['id']}.jpg") else "ffmpeg")
 
     # Integrity BEFORE upload: the bytes must be exactly the artifact the
-    # owner approved. The one-shot binds sha256 at approval time and claim
-    # carries it back on the intent; a mismatch is a hard pre-upload stop.
+    # owner approved. The hash is MANDATORY — a missing hash means the
+    # approval did not carry one, and publishing unverified bytes is not
+    # acceptable.
     expected_sha = (intent.get("sha256") or post.get("sha256") or "").lower()
-    if expected_sha:
-        import hashlib
-        got = hashlib.sha256(f.read_bytes()).hexdigest()
-        if got != expected_sha:
-            igpublish("report", intentId=intent["id"], state="failed",
-                      error=f"sha256 mismatch: got {got[:12]}… want {expected_sha[:12]}…")
-            log.error("[media] post %s sha256 mismatch — refusing upload",
-                      post.get("shortcode"))
-            return {"ok": False, "reason": "sha256 mismatch"}
-    else:
-        log.warning("[media] post %s: no approved sha256 — upload proceeds "
-                    "without a byte-level check", post.get("shortcode"))
+    if not expected_sha:
+        igpublish("report", intentId=intent["id"], state="failed",
+                  error="no approved sha256 — refusing to upload unverified bytes")
+        log.error("[media] post %s: no approved sha256 — refusing upload",
+                  post.get("shortcode"))
+        return {"ok": False, "reason": "missing sha256"}
+    import hashlib
+    got = hashlib.sha256(f.read_bytes()).hexdigest()
+    if got != expected_sha:
+        igpublish("report", intentId=intent["id"], state="failed",
+                  error=f"sha256 mismatch: got {got[:12]}… want {expected_sha[:12]}…")
+        log.error("[media] post %s sha256 mismatch — refusing upload",
+                  post.get("shortcode"))
+        return {"ok": False, "reason": "sha256 mismatch"}
 
     # Validate the bytes we actually hold BEFORE the gated create call, and log
     # what Instagram will do with this ratio. Adds one ffprobe on a path that
@@ -450,7 +495,7 @@ def publish_one(post: dict, mode: str, as_reel: bool,
             return {"ok": False, "reason": f"gate: {why}"}
         out = pub.publish_video(str(f), caption=intent.get("caption") or "",
                                 as_reel=as_reel,
-                                thumbnail_path=str(thumb) if thumb else None)
+                                thumbnail_path=str(thumb))
     except igp.CheckpointRequired as e:
         igpublish("report", intentId=intent["id"], state="checkpoint",
                   error=str(e)[:200])
@@ -569,8 +614,13 @@ def _run_due(due: list) -> int:
     for d in due:
         log.info("[tick] publishing due post %s (%s, mode=%s)",
                  d["postId"], d.get("shortcode"), d.get("mode"))
+        # The cover and the approved hash MUST survive this hop: the worker's
+        # clip_upload needs a thumbnail (no MoviePy on this host) and the
+        # sha256 gate needs the hash the owner approved.
         r = publish_one({"id": d["postId"], "shortcode": d.get("shortcode"),
                          "transformedFileId": d.get("fileId") or d.get("transformedFileId"),
+                         "thumbFileId": d.get("thumbFileId"),
+                         "sha256": d.get("sha256"),
                          "mediaType": "video"},
                        mode=d.get("mode", "auto"), as_reel=d.get("asReel", True),
                        approval_token=d.get("approvalToken"))

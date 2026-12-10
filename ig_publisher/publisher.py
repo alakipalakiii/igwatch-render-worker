@@ -201,6 +201,20 @@ class DirectInstagramPublisher:
         chk = pre_check(video_path, as_reel=as_reel)
         if not chk.ok:
             return PublishOutcome.bad(f"media_rejected: {chk.reason} — {chk.detail}")
+        # A Reel upload MUST carry a cover: the SDK's own generator needs
+        # MoviePy, which is not installed on this host (and is deliberately not
+        # added). Without a cover the SDK raises before uploading, so the
+        # publisher refuses up front with a definitive pre-upload failure.
+        if as_reel:
+            if not thumbnail_path:
+                return PublishOutcome.bad("cover_missing: no thumbnail for the Reel")
+            try:
+                from .media_pre import validate_cover
+                cv = validate_cover(thumbnail_path)
+            except Exception as e:
+                return PublishOutcome.bad(f"cover_unreadable: {str(e)[:120]}")
+            if not cv.ok:
+                return PublishOutcome.bad(f"cover_rejected: {cv.reason} — {cv.detail}")
         self._configure_started = False
         try:
             if as_reel:

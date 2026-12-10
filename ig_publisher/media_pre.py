@@ -181,6 +181,78 @@ def aspect_note(w, h) -> str:
     return f"{w}×{h} (ratio {ratio:.3f}) — اینستاگرام ممکن است لبهها را ببرد"
 
 
+# ---- cover (thumbnail) helpers ----------------------------------------
+
+COVER_MAX_BYTES = 8 * 1024 * 1024
+COVER_MAX_SIDE = 1920
+
+
+def validate_cover(path: str) -> PreCheckResult:
+    """A cover must be a readable JPEG (Instagram's cover format) with sane
+    dimensions. Checked locally so a corrupt file never reaches an upload."""
+    p = Path(path)
+    if not p.is_file():
+        return PreCheckResult(ok=False, reason="cover_missing",
+                              detail=f"no cover file: {p.name}")
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        return PreCheckResult(ok=False, reason="cover_unreadable",
+                              detail=str(e)[:120])
+    if size <= 0:
+        return PreCheckResult(ok=False, reason="cover_empty",
+                              detail="cover file is empty")
+    if size > COVER_MAX_BYTES:
+        return PreCheckResult(ok=False, reason="cover_too_large",
+                              detail=f"{size} B > {COVER_MAX_BYTES} B cover cap")
+    with p.open("rb") as fh:
+        head = fh.read(3)
+    if head != b"\xff\xd8\xff":
+        return PreCheckResult(ok=False, reason="cover_not_jpeg",
+                              detail="cover is not a JPEG (SOI marker missing)")
+    # Dimensions via ffprobe (the same binary that reads the media).
+    meta = _ffprobe(str(p))
+    if meta and meta.get("width") and meta.get("height"):
+        w, h = int(meta["width"]), int(meta["height"])
+        if w <= 0 or h <= 0:
+            return PreCheckResult(ok=False, reason="cover_bad_dimensions",
+                                  detail=f"{w}x{h}")
+        if max(w, h) > COVER_MAX_SIDE:
+            return PreCheckResult(ok=False, reason="cover_too_big",
+                                  detail=f"{w}x{h} > {COVER_MAX_SIDE}px")
+        return PreCheckResult(ok=True, width=w, height=h,
+                              detail=f"cover {w}x{h} ok")
+    return PreCheckResult(ok=True, detail="cover JPEG ok (dimensions unverified)")
+
+
+def make_cover(video_path: str, out_path: str,
+               at_seconds: float = 0.0) -> PreCheckResult:
+    """Render a JPEG cover from the video with the EXISTING ffmpeg.
+
+    The SDK's own thumbnail generator needs MoviePy (not installed on the
+    Free plan and deliberately not added), so the worker makes the cover
+    itself. One frame, no audio, scale to fit 1080x1920, JPEG quality 3."""
+    bin_ = _ffmpeg_bin()
+    if bin_ is None:
+        return PreCheckResult(ok=False, reason="no_ffmpeg",
+                              detail="ffmpeg not found on this host")
+    import subprocess
+    cmd = [
+        bin_, "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", f"{max(0.0, at_seconds):.3f}", "-i", str(video_path),
+        "-frames:v", "1",
+        "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,"
+               "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black",
+        "-q:v", "3", str(out_path),
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=180)
+    except Exception as e:
+        return PreCheckResult(ok=False, reason="ffmpeg_failed",
+                              detail=str(e)[:180])
+    return validate_cover(str(out_path))
+
+
 # ---- ffprobe helper (optional; silent on missing binary) ------------
 
 def _ffprobe_bin() -> Optional[str]:
