@@ -262,7 +262,9 @@ def igpublish(action: str, **body) -> dict:
 # (discovery + download + FFmpeg queue). The cheap igpublish poll reports
 # whether there is work at all (`autoNeeded`); only then is the heavy call
 # made, so an idle host never pays that closure.
-TICK_TOKEN = os.environ.get("TICK_TOKEN", "")
+# The bearer is the publisher token the host already holds (IG_TOKEN), which
+# the bot's worker_tick endpoint accepts — no new secret on the host.
+TICK_TOKEN = os.environ.get("TICK_TOKEN") or IG_TOKEN
 _auto_next = [0.0]
 AUTO_TICK_MIN_S = 600.0
 
