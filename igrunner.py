@@ -70,6 +70,16 @@ MGR_TOKEN = os.environ.get("TG_MGR_TOKEN", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 IG_TOKEN = os.environ.get("IG_TOKEN", "") or os.environ.get("FHM_TOKEN", "")
 JAR = os.environ.get("IG_SESSION_JAR", "/data/igwatch/ig_session.enc")
+# Per-destination sessions: each destination OWNS a jar file. A session is
+# never shared across accounts (device identity + challenge binding), so
+# destination 'default' is the existing jar and any other id gets its own
+# file under sessions/. A missing jar is a fail-closed skip, never a borrow.
+def jar_for(dest_id: str | None) -> str:
+    d = str(dest_id or "default")
+    if d == "default":
+        return JAR
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", d)[:40] or "default"
+    return str(Path(JAR).parent / "sessions" / f"{safe}.enc")
 KEY = os.environ.get("IG_SESSION_KEY", "")
 # 270 s, not 300: the Mini App handoff TTL is 300 s (igconnect TTL_S).
 # An idle 300 s loop races the TTL — a submit landing just after a poll
@@ -247,6 +257,33 @@ def _mgr_post(module: str, args: dict) -> dict:
 def igpublish(action: str, **body) -> dict:
     return mgr_run("endpoints/igpublish", {"token": IG_TOKEN, "action": action, **body})
 
+
+# The autonomous pipeline lives behind a DIFFERENT, heavier module closure
+# (discovery + download + FFmpeg queue). The cheap igpublish poll reports
+# whether there is work at all (`autoNeeded`); only then is the heavy call
+# made, so an idle host never pays that closure.
+TICK_TOKEN = os.environ.get("TICK_TOKEN", "")
+_auto_next = [0.0]
+AUTO_TICK_MIN_S = 600.0
+
+
+def tick_auto(needed: bool) -> None:
+    """Run the autonomous pipeline ONCE when the bot says work exists."""
+    if not needed or not TICK_TOKEN:
+        return
+    now = time.time()
+    if now < _auto_next[0]:
+        return
+    _auto_next[0] = now + AUTO_TICK_MIN_S
+    try:
+        r = mgr_run("endpoints/worker_tick", {"token": TICK_TOKEN})
+        srcs = (r.get("auto") or {}).get("sources") or []
+        moved = [s for s in srcs if s.get("discovered") or s.get("archived") or s.get("queued")]
+        if moved:
+            log.info("[auto] %s", json.dumps(moved)[:300])
+    except Exception as e:
+        log.warning("[auto] tick failed: %s", str(e)[:160])
+
 # --- dependency bootstrap (/data venv, resume-safe) ----------------------
 def ensure_deps(depth: int = 0) -> None:
     """Create /data/igvenv + pip install on first boot; reuse afterwards.
@@ -319,12 +356,17 @@ def download_media(file_id: str, dest: Path) -> None:
         dest.write_bytes(r.read())
 
 # --- session probe (read-only, never bypasses a checkpoint) -------------
-def probe_session() -> dict:
-    if str(_IGPUB) not in sys.path:
+def probe_session(dest_id: str = "default") -> dict:
+    if str(_IGPUB.parent) not in sys.path:
         sys.path.insert(0, str(_IGPUB.parent))
     from ig_publisher import probe_readonly
-    rep = probe_readonly.run_probe(jar_path=JAR,
-                                   username=os.environ.get("IG_USERNAME") or None)
+    target = jar_for(dest_id)
+    username = os.environ.get("IG_USERNAME") or None
+    if dest_id != "default":
+        ds = igpublish("destinations").get("destinations") or []
+        match = next((d for d in ds if d.get("id") == str(dest_id)), None)
+        username = match.get("username") if match else None
+    rep = probe_readonly.run_probe(jar_path=target, username=username)
     return {
         "ok": rep.ran and not rep.checkpoint and not rep.error,
         "checkpoint": rep.checkpoint,
@@ -334,7 +376,7 @@ def probe_session() -> dict:
 
 # --- one publish ----------------------------------------------------------
 def publish_one(post: dict, mode: str, as_reel: bool,
-                approval_token: str | None = None) -> dict:
+                approval_token: str | None = None, dest_id: str = "default") -> dict:
     """Claim → download → gated Reel upload → report. Never re-runs a post
     that already has a confirmed / publish_unknown / checkpoint intent —
     the bot's claimIntent enforces that; we forward the block.
@@ -355,8 +397,14 @@ def publish_one(post: dict, mode: str, as_reel: bool,
                   post["id"], sdk_why)
         return {"ok": False, "reason": f"incompatible SDK: {sdk_why}"}
 
+    target_jar = jar_for(dest_id)
+    # A destination-specific read-only probe runs BEFORE claim, so no owner
+    # approval or auto intent is consumed when this account has no usable jar.
+    probe = probe_session(dest_id)
+    if probe.get("checkpoint") or not probe.get("ok"):
+        return {"ok": False, "reason": probe.get("error") or "session unavailable"}
     claim = igpublish("claim", postId=post["id"], mode=mode, asReel=as_reel,
-                      approvalToken=approval_token)
+                      approvalToken=approval_token, destId=dest_id)
     if not claim.get("ok"):
         log.info("[claim] blocked post %s: %s", post["id"], claim.get("reason"))
         return {"ok": False, "reason": claim.get("reason")}
@@ -376,7 +424,7 @@ def publish_one(post: dict, mode: str, as_reel: bool,
                   error=f"tmp: {str(e)[:200]}")
         return {"ok": False, "reason": str(e)[:200]}
     try:
-        return _publish_in_tmp(post, intent, tmp, mode, as_reel, approval_token)
+        return _publish_in_tmp(post, intent, tmp, mode, as_reel, approval_token, target_jar)
     finally:
         # Every outcome — success, failure, exception — removes the temp dir.
         # The 3 GB /data disk is small and a leaked 17 MB Reel adds up.
@@ -384,7 +432,8 @@ def publish_one(post: dict, mode: str, as_reel: bool,
 
 
 def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
-                    as_reel: bool, approval_token: str | None = None) -> dict:
+                    as_reel: bool, approval_token: str | None = None,
+                    jar_path: str | None = None) -> dict:
     """The body of one publish attempt, inside the temp dir it owns."""
     from ig_publisher import publisher as igp
     from ig_publisher import session_store as ss
@@ -478,7 +527,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
                     post.get("shortcode"), str(e)[:150])
 
     try:
-        cl = ss.load_session(JAR, username=os.environ.get("IG_USERNAME") or None)
+        cl = ss.load_session(jar_path or JAR, username=os.environ.get("IG_USERNAME") or None)
         # Zero SDK-side HTTP retries; clip_upload's same-upload_id configure
         # continuations are the only re-sends allowed.
         igp.harden_client(cl)
@@ -557,6 +606,11 @@ def one_tick() -> int:
         return 0
     due_list = st.get("due") or []
     _BUSY = bool(due_list or st.get("probeRequested") or (st.get("credential") or {}).get("job"))
+    # The autonomous pipeline: only when the bot reports pending work.
+    try:
+        tick_auto(bool(st.get("autoNeeded")))
+    except Exception as e:
+        log.warning("[auto] signal failed: %s", str(e)[:160])
     # The bot's settings row is the only copy of our PUBLIC key. Publish it at
     # boot and re-publish on the first tick that finds it missing (a settings
     # reset, or a boot-time call that raced the endpoint deploy).
@@ -564,8 +618,7 @@ def one_tick() -> int:
         try:
             ensure_cred_keypair()
         except Exception as e:
-            log.warning("[tick] keypair republish error: %s", str(e)[:150])
-    # Consume any Mini App credential handoff (works with the master switch off).
+            log.warning("[tick] keypair republish error: %s", str(e)[:150])    # Consume any Mini App credential handoff (works with the master switch off).
     # The handoff rides the poll reply: no second manage/run per tick.
     try:
         cred_job = (st.get("credential") or {}).get("job") or None
@@ -603,40 +656,23 @@ def one_tick() -> int:
 
 
 def _run_due(due: list) -> int:
-    """Probe the session, then publish each gated entry. Shared by the normal
-    (master on) path and the one-shot (master off) path."""
-    probe = probe_session()
-    if probe.get("checkpoint"):
-        log.error("[tick] session checkpoint pending — STOP; owner must "
-                  "refresh the jar. %s", probe.get("error", ""))
-        for d in due:
-            try:
-                c = igpublish("claim", postId=d["postId"], mode=d.get("mode", "auto"),
-                              asReel=d.get("asReel", True))
-                if c.get("ok"):
-                    igpublish("report", intentId=c["intent"]["id"],
-                              state="checkpoint",
-                              error="session checkpoint pending")
-            except Exception as e:
-                log.warning("[tick] checkpoint-park post %s: %s", d["postId"], e)
-        return 0
-    if not probe.get("ok"):
-        log.error("[tick] session probe failed: %s", probe.get("error"))
-        return 0
+    """Probe and publish each destination independently; checkpoint stops its lane."""
     confirmed = 0
     for d in due:
-        log.info("[tick] publishing due post %s (%s, mode=%s)",
-                 d["postId"], d.get("shortcode"), d.get("mode"))
-        # The cover and the approved hash MUST survive this hop: the worker's
-        # clip_upload needs a thumbnail (no MoviePy on this host) and the
-        # sha256 gate needs the hash the owner approved.
+        dest_id = str(d.get("destId") or "default")
+        probe = probe_session(dest_id)
+        if probe.get("checkpoint") or not probe.get("ok"):
+            log.error("[tick] destination %s probe failed/checkpoint — hold: %s",
+                      dest_id, probe.get("error") or "session unavailable")
+            continue
+        log.info("[tick] publishing due post %s (%s, mode=%s, destination=%s)",
+                 d["postId"], d.get("shortcode"), d.get("mode"), dest_id)
         r = publish_one({"id": d["postId"], "shortcode": d.get("shortcode"),
                          "transformedFileId": d.get("fileId") or d.get("transformedFileId"),
-                         "thumbFileId": d.get("thumbFileId"),
-                         "sha256": d.get("sha256"),
+                         "thumbFileId": d.get("thumbFileId"), "sha256": d.get("sha256"),
                          "mediaType": "video"},
                        mode=d.get("mode", "auto"), as_reel=d.get("asReel", True),
-                       approval_token=d.get("approvalToken"))
+                       approval_token=d.get("approvalToken"), dest_id=dest_id)
         if r.get("ok"):
             confirmed += 1
     return confirmed
@@ -713,8 +749,11 @@ def _clear_pending(job_id: str = "") -> None:
         _PENDING.clear()
 
 
-def _settings_path() -> Path:
-    return Path(JAR).parent / "ig_settings.json"
+def _settings_path(dest_id: str = "default") -> Path:
+    if str(dest_id) == "default":
+        return Path(JAR).parent / "ig_settings.json"
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", str(dest_id))[:40] or "default"
+    return Path(JAR).parent / "sessions" / f"{safe}.settings.json"
 
 
 # The ONLY settings keys that describe the device/identity. Everything else
@@ -731,19 +770,11 @@ _AUTH_SETTING_KEYS = ("cookies", "authorization_data", "ig_u_rur", "ig_www_claim
                       "fbns_auth", "last_login")
 
 
-def _new_client():
-    """Build a Client that reuses the SAME device identity as last time.
-
-    Instagram binds a challenge to the device that started it, so a retry from
-    fresh uuids looks like a new device and re-triggers the checkpoint.
-    instagrapi's own remedy is "retry with the same saved client settings".
-    The identity is saved right after creation, so it survives a failed login
-    too; before this, a failed attempt left nothing on disk and every retry
-    looked like a new device (proven on the host 2026-12-02: two 'suspicious
-    login' prompts)."""
+def _new_client(dest_id: str = "default"):
+    """Build Client with identity isolated by destination account."""
     from instagrapi import Client
     cl = Client()
-    p = _settings_path()
+    p = _settings_path(dest_id)
     if p.exists():
         try:
             s = json.loads(p.read_text())
@@ -758,12 +789,12 @@ def _new_client():
     return cl
 
 
-def _save_settings(cl) -> None:
+def _save_settings(cl, dest_id: str = "default") -> None:
     """Persist device identity ONLY (allowlist above) — never cookies, never a
     token, never an authorization blob. The allowlist is deliberate: a
     blocklist missed instagrapi's `authorization_data` (a live bearer token)."""
     try:
-        p = _settings_path()
+        p = _settings_path(dest_id)
         p.parent.mkdir(parents=True, exist_ok=True)
         s = cl.get_settings()
         ident = {k: s[k] for k in _IDENTITY_KEYS if k in s}
@@ -829,15 +860,30 @@ def consume_pending_credentials(job=None) -> None:
     username = cred.get("username") or ""
     password = cred.get("password") or ""
     code = cred.get("twoFactorCode") or ""
+    dest_id = str(cred.get("destinationId") or "default")
+    if dest_id != "default":
+        known = igpublish("destinations").get("destinations") or []
+        match = next((d for d in known if d.get("id") == dest_id), None)
+        if not match:
+            igpublish("cred_state", jobId=job_id, state="failed", error="unknown destination")
+            return
+        if match.get("username") and match["username"].lower() != str(username).lower():
+            igpublish("cred_state", jobId=job_id, state="failed", error="destination username mismatch")
+            return
     deadline = float(job.get("expiry") or (time.time() + 300))
     # `box` must BE _PENDING, not a copy: the resume path writes into _PENDING
     # and the parked login thread reads the same dict.
     with _PENDING_LOCK:
         _PENDING.clear()
-        _PENDING.update({"jobId": job_id, "evt": threading.Event(), "code": None})
+        _PENDING.update({"jobId": job_id, "evt": threading.Event(), "code": None,
+                         "destinationId": str(cred.get("destinationId") or "default")})
         box = _PENDING
+    dest_id = str(cred.get("destinationId") or "default")
+    target_jar = jar_for(dest_id)
+    if dest_id != "default" and not Path(target_jar).exists():
+        Path(target_jar).parent.mkdir(parents=True, exist_ok=True)
     t = threading.Thread(target=_login_thread, daemon=True,
-                         args=(job_id, username, password, code, box, deadline))
+                         args=(job_id, username, password, code, box, deadline, dest_id))
     box["thread"] = t
     t.start()
     # The loop must stay responsive (a challenge parks this thread for up to the
@@ -846,14 +892,15 @@ def consume_pending_credentials(job=None) -> None:
     t.join(1.5)
 
 
-def _login_thread(job_id, username, password, code, box, deadline) -> None:
-    ok, err, state = _do_login(username, password, code, box, deadline)
+def _login_thread(job_id, username, password, code, box, deadline, dest_id="default") -> None:
+    ok, err, state = _do_login(username, password, code, box, deadline, dest_id)
     # The Mini App reads the NEWEST row. A resume submission created one, so a
     # terminal state must land there — otherwise the newest row stays at
     # "waiting for a code" forever and the form never comes back.
     report_id = box.get("reportJobId") or job_id
     if ok:
-        igpublish("login_done", jobId=job_id, ok=True, username=username)
+        igpublish("login_done", jobId=job_id, ok=True, username=username,
+                  destinationId=dest_id)
         log.info("[cred] login OK for @%s — jar written", username)
         _clear_pending(job_id)
         return
@@ -869,7 +916,8 @@ def _login_thread(job_id, username, password, code, box, deadline) -> None:
         return
     if state == "challenge_timeout":
         igpublish("cred_state", jobId=report_id, state="expired")
-        igpublish("login_done", jobId=job_id, ok=False, username=username, error=state)
+        igpublish("login_done", jobId=job_id, ok=False, username=username, error=state,
+                  destinationId=dest_id)
         log.error("[cred] challenge for @%s expired without a code", username)
         _clear_pending(job_id)
         return
@@ -877,7 +925,8 @@ def _login_thread(job_id, username, password, code, box, deadline) -> None:
         # A code arrived and Instagram refused it. Not a password problem, so
         # it must not surface as one.
         igpublish("cred_state", jobId=report_id, state="challenge_failed", error=err)
-        igpublish("login_done", jobId=job_id, ok=False, username=username, error=err)
+        igpublish("login_done", jobId=job_id, ok=False, username=username, error=err,
+                  destinationId=dest_id)
         log.error("[cred] challenge rejected for @%s", username)
         _clear_pending(job_id)
         return
@@ -888,12 +937,14 @@ def _login_thread(job_id, username, password, code, box, deadline) -> None:
         # explicitly is the honest answer — never "waiting for a code", never
         # a password error.
         igpublish("cred_state", jobId=report_id, state="challenge_unsupported", error=err)
-        igpublish("login_done", jobId=job_id, ok=False, username=username, error=err)
+        igpublish("login_done", jobId=job_id, ok=False, username=username, error=err,
+                  destinationId=dest_id)
         log.error("[cred] @%s: challenge not finishable here (%s)", username, state)
         _clear_pending(job_id)
         return
     igpublish("cred_state", jobId=report_id, state="failed", error=err)
-    igpublish("login_done", jobId=job_id, ok=False, username=username, error=err)
+    igpublish("login_done", jobId=job_id, ok=False, username=username, error=err,
+              destinationId=dest_id)
     log.error("[cred] login FAILED @%s: %s", username, err)
     _clear_pending(job_id)
 
@@ -905,8 +956,7 @@ def _resume_login(job_id: str, code: str) -> None:
         username = _PENDING.get("username")
         password = _PENDING.get("password")
         deadline = float(_PENDING.get("deadline") or 0)
-        # The SAME dict, not a copy: the parked login thread is waiting on
-        # box["evt"] and reads box["code"] when it wakes.
+        dest_id = str(_PENDING.get("destinationId") or "default")
         box = _PENDING
     if not code:
         igpublish("cred_state", jobId=job_id, state="failed", error="empty code")
@@ -926,11 +976,12 @@ def _resume_login(job_id: str, code: str) -> None:
         # that carries the code, reusing the parked password.
         with _PENDING_LOCK:
             _PENDING.clear()
-            _PENDING.update({"jobId": job_id, "evt": threading.Event(), "code": None})
+            _PENDING.update({"jobId": job_id, "evt": threading.Event(), "code": None,
+                             "destinationId": dest_id})
             newbox = _PENDING
         deadline = time.time() + CHALLENGE_WINDOW_S
         t = threading.Thread(target=_login_thread, daemon=True,
-                             args=(job_id, username, password, code, newbox, deadline))
+                             args=(job_id, username, password, code, newbox, deadline, dest_id))
         newbox["thread"] = t
         t.start()
         t.join(1.5)
@@ -1173,7 +1224,8 @@ def _caa_two_step_evidence(exc) -> bool:
     return _caa_challenge_type(exc) in ("caa_2sv", "caa_2sv_incomplete")
 
 
-def _do_login(username, password, code="", box=None, deadline=None):
+def _do_login(username, password, code="", box=None, deadline=None,
+              dest_id="default"):
     """ONE instagrapi login attempt. Returns (ok, error, state).
 
     state: '' on success; '2fa'; 'challenge_timeout'; 'failed' otherwise. The
@@ -1229,7 +1281,7 @@ def _do_login(username, password, code="", box=None, deadline=None):
         raise _ChallengeTimeout("challenge code not provided before the window closed")
 
     try:
-        cl = _new_client()
+        cl = _new_client(dest_id)
         _single_caa_attempt(cl)
         # Pre-fallback capture: the legacy fallback replaces last_response/
         # last_json before the final error exists. Wrap the instance method so
@@ -1274,7 +1326,9 @@ def _do_login(username, password, code="", box=None, deadline=None):
         # from a temp file and prove the authenticated identity with a
         # read-only self-read. Only then may it become the real session and
         # login_done(ok) may be reported.
-        candidate = JAR + ".candidate"
+        target_jar = jar_for(dest_id)
+        Path(target_jar).parent.mkdir(parents=True, exist_ok=True)
+        candidate = target_jar + ".candidate"
         try:
             ss.encrypt_jar(jar, candidate)
             cl2 = ss.load_session(candidate)
@@ -1283,14 +1337,14 @@ def _do_login(username, password, code="", box=None, deadline=None):
                                     ds_user_id=jar.get("ds_user_id"))
             if not v.get("ok"):
                 return False, f"candidate session failed identity check: {v.get('detail')}", "failed"
-            os.replace(candidate, JAR)
+            os.replace(candidate, target_jar)
         finally:
             try:
                 if os.path.exists(candidate):
                     os.unlink(candidate)
             except OSError:
                 pass
-        _save_settings(cl)
+        _save_settings(cl, dest_id)
         return True, "", ""
     except Exception as e:
         name = type(e).__name__

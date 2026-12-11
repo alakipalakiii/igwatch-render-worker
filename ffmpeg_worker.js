@@ -388,6 +388,7 @@ function pickClosure(mods, entry) {
   return picked;
 }
 let mgrSources = null;
+let allMods = null;          // whole canonical set, for the worker_tick closure
 async function loadMgrSources(refresh) {
   if (mgrSources && !refresh) return mgrSources;
   // The canonical sources are fetched fresh on every boot. They used to be
@@ -418,6 +419,7 @@ async function loadMgrSources(refresh) {
   const raw = await safeText(res, 'loadMgrSources.manageGet');
   let env; try { env = JSON.parse(raw); } catch { env = {}; }
   const mods = env.result?.canonical_modules || {};
+  allMods = mods;            // the autonomous tick needs its own closure
   // Send the WHOLE canonical map as `sources`. Picking a hand-listed subset is
   // fragile: worker_ffm's closure reaches publishcard → igpublish → source →
   // rsshub/igembed → igconnect, and adding an import anywhere breaks it with
@@ -551,6 +553,12 @@ async function fhm(action, body) {
   }
   return r;
 }
+
+// ── autonomous tick ────────────────────────────────────────────────────────
+// The autonomous pipeline (discover → archive → render) is driven by the
+// IGRS's poll reply (`autoNeeded`): only when the bot says there is work
+// does the igrunner make ONE extra manage/run to endpoints/worker_tick.
+// The Node worker therefore never pays the heavy closure on its own clock.
 
 // --- the rounded-rect alpha mask, generated per geometry --------------------
 // Gate 16: the inner window and corner radius come from the owner's saved
@@ -1489,7 +1497,7 @@ async function main() {
         continue;
       }
       if (!r.job) {
-        // No render job. The claim REPLY already told us whether a poster job
+        // The claim REPLY already told us whether a poster job
         // is waiting (posterWaiting), so the extra posterClaim manage/run —
         // ~144 KB of module sources each idle poll — only happens when there
         // actually is one. `posterWaiting` absent (old endpoint) → keep the
