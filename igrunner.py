@@ -254,8 +254,24 @@ def _mgr_post(module: str, args: dict) -> dict:
         raise RuntimeError(f"manage/run {module}: {env.get('description')}")
     return (env.get("result") or {}).get("result") or {}
 
+# The endpoint is split so the worker's EVERY-POLL closure stays small (the
+# Free plan meters the bytes): the hot actions live in endpoints/igpublish,
+# the once-per-login actions in endpoints/igpublish_cred and the
+# administrative destination registry in endpoints/igpublish_dests.
+_IGPUBLISH_MODULES = {
+    "consume_credential": "endpoints/igpublish_cred",
+    "cred_state": "endpoints/igpublish_cred",
+    "login_done": "endpoints/igpublish_cred",
+    "probe_done": "endpoints/igpublish_cred",
+    "set_pubkey": "endpoints/igpublish_cred",
+    "destinations": "endpoints/igpublish_dests",
+    "destConnected": "endpoints/igpublish_dests",
+}
+
+
 def igpublish(action: str, **body) -> dict:
-    return mgr_run("endpoints/igpublish", {"token": IG_TOKEN, "action": action, **body})
+    module = _IGPUBLISH_MODULES.get(action, "endpoints/igpublish")
+    return mgr_run(module, {"token": IG_TOKEN, "action": action, **body})
 
 
 # The autonomous pipeline lives behind a DIFFERENT, heavier module closure
@@ -422,11 +438,12 @@ def publish_one(post: dict, mode: str, as_reel: bool,
         tmp_base.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="igpub_", dir=str(tmp_base)))
     except Exception as e:
-        igpublish("report", intentId=intent["id"], state="failed",
+        igpublish("report", intentId=intent["id"], state="failed", category="transient",
                   error=f"tmp: {str(e)[:200]}")
         return {"ok": False, "reason": str(e)[:200]}
     try:
-        return _publish_in_tmp(post, intent, tmp, mode, as_reel, approval_token, target_jar)
+        return _publish_in_tmp(post, intent, tmp, mode, as_reel, approval_token,
+                               target_jar, dest_id)
     finally:
         # Every outcome — success, failure, exception — removes the temp dir.
         # The 3 GB /data disk is small and a leaked 17 MB Reel adds up.
@@ -435,7 +452,7 @@ def publish_one(post: dict, mode: str, as_reel: bool,
 
 def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
                     as_reel: bool, approval_token: str | None = None,
-                    jar_path: str | None = None) -> dict:
+                    jar_path: str | None = None, dest_id: str = "default") -> dict:
     """The body of one publish attempt, inside the temp dir it owns."""
     from ig_publisher import publisher as igp
     from ig_publisher import session_store as ss
@@ -443,7 +460,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
     try:
         download_media(post["transformedFileId"], f)
     except Exception as e:
-        igpublish("report", intentId=intent["id"], state="failed",
+        igpublish("report", intentId=intent["id"], state="failed", category="transient",
                   error=f"download: {str(e)[:200]}")
         return {"ok": False, "reason": str(e)[:200]}
 
@@ -479,7 +496,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
         else:
             cover_detail = f"{mk.reason}: {mk.detail}"
     if thumb is None:
-        igpublish("report", intentId=intent["id"], state="failed",
+        igpublish("report", intentId=intent["id"], state="failed", category="config",
                   error=f"cover_unavailable: {cover_detail}"[:200])
         log.error("[media] post %s: no usable cover — refusing upload (%s)",
                   post.get("shortcode"), cover_detail)
@@ -494,7 +511,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
     # acceptable.
     expected_sha = (intent.get("sha256") or post.get("sha256") or "").lower()
     if not expected_sha:
-        igpublish("report", intentId=intent["id"], state="failed",
+        igpublish("report", intentId=intent["id"], state="failed", category="config",
                   error="no approved sha256 — refusing to upload unverified bytes")
         log.error("[media] post %s: no approved sha256 — refusing upload",
                   post.get("shortcode"))
@@ -502,7 +519,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
     import hashlib
     got = hashlib.sha256(f.read_bytes()).hexdigest()
     if got != expected_sha:
-        igpublish("report", intentId=intent["id"], state="failed",
+        igpublish("report", intentId=intent["id"], state="failed", category="config",
                   error=f"sha256 mismatch: got {got[:12]}… want {expected_sha[:12]}…")
         log.error("[media] post %s sha256 mismatch — refusing upload",
                   post.get("shortcode"))
@@ -516,7 +533,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
         from ig_publisher.media_pre import pre_check, aspect_note
         chk = pre_check(str(f), as_reel=as_reel)
         if not chk.ok:
-            igpublish("report", intentId=intent["id"], state="failed",
+            igpublish("report", intentId=intent["id"], state="failed", category="config",
                       error=f"media_rejected: {chk.reason} — {chk.detail}"[:200])
             log.warning("[media] post %s rejected: %s — %s",
                         post.get("shortcode"), chk.reason, chk.detail)
@@ -529,19 +546,26 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
                     post.get("shortcode"), str(e)[:150])
 
     try:
+        # The LAST authorization check, immediately before the upload: the
+        # owner may have pressed the emergency stop while the video was
+        # downloading. The backend answers — the worker never guesses.
+        pre = igpublish("pre_upload", postId=post["id"], destId=dest_id, mode=mode)
+        if not pre.get("ok"):
+            igpublish("report", intentId=intent["id"], state="failed", category="config",
+                      error=f"gate: {str(pre.get('reason'))[:180]}")
+            return {"ok": False, "reason": f"gate: {pre.get('reason')}"}
         cl = ss.load_session(jar_path or JAR, username=os.environ.get("IG_USERNAME") or None)
         # Zero SDK-side HTTP retries; clip_upload's same-upload_id configure
         # continuations are the only re-sends allowed.
         igp.harden_client(cl)
-        # $IG_MASTER_SWITCH is the automation switch and stays off. A manual
-        # Reel carries its own single-post approval, which the bot has already
-        # verified and burned in `claim` above — so this one publish is
-        # authorized explicitly, without touching the switch.
-        pub = igp.DirectInstagramPublisher(
-            cl, master_switch=True if approval_token else None)
+        # The BACKEND is the authority: it revalidated the authorization at
+        # claim time and again immediately before this upload. The worker
+        # never consults an env var for the master switch — that was the bug
+        # that blocked every automatic publication.
+        pub = igp.DirectInstagramPublisher(cl, master_switch=True)
         allowed, why = pub.can_publish()
         if not allowed:
-            igpublish("report", intentId=intent["id"], state="failed",
+            igpublish("report", intentId=intent["id"], state="failed", category="config",
                       error=f"gate: {why}")
             return {"ok": False, "reason": f"gate: {why}"}
         out = pub.publish_video(str(f), caption=intent.get("caption") or "",
@@ -586,7 +610,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
         log.warning("[publish] UNKNOWN post %s: %s (parks, no auto-retry)",
                     post.get("shortcode"), out.error[:200])
         return {"ok": False, "unknown": True, "reason": out.error[:200]}
-    igpublish("report", intentId=intent["id"], state="failed",
+    igpublish("report", intentId=intent["id"], state="failed", category="transient",
               error=out.error[:200])
     return {"ok": False, "reason": out.error[:200]}
 
