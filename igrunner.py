@@ -215,6 +215,32 @@ def _closure(module: str) -> dict:
     return got
 
 
+# The platform's rate limit (60 manage/run calls per minute) throttles the
+# worker when it polls too fast. A fixed sleep just produced another 429
+# every cycle; this is a PERSISTENT, conservative backoff: it grows with each
+# consecutive refusal and resets the moment a tick succeeds.
+_THROTTLE_LADDER_S = [30, 60, 120, 300, 600]
+_throttle = [0]          # index into the ladder
+# The traffic breaker's wait: how long the worker must not poll again. Set by
+# the poll reply when the host's daily allowance is nearly spent.
+_traffic_wait = [0]
+
+
+def _throttle_wait(e: Exception, body: str = "") -> int:
+    """How long to wait after a platform 429: the server's Retry-After when it
+    gave one, else the next rung of the conservative ladder."""
+    seconds = 0
+    m = re.search(r'"retry_after"\s*:\s*(\d+)', body or "")
+    if m:
+        seconds = int(m.group(1))
+    idx = min(_throttle[0], len(_THROTTLE_LADDER_S) - 1)
+    ladder = _THROTTLE_LADDER_S[idx]
+    _throttle[0] = min(idx + 1, len(_THROTTLE_LADDER_S) - 1)
+    # The server's own instruction wins when it is LONGER; a short one is
+    # raised to the ladder, because a 1 s retry is what caused the flood.
+    return max(seconds, ladder)
+
+
 def mgr_run(module: str, args: dict) -> dict:
     """POST manage/run. `sources` is the module's transitive closure."""
     for attempt in (0, 1):
@@ -226,6 +252,10 @@ def mgr_run(module: str, args: dict) -> dict:
                 body = e.read().decode()[:300]
             except Exception:
                 pass
+            # A 429 is the PLATFORM's rate limit (60 calls/min). It is not a
+            # stale-snapshot problem, so it never triggers the refresh path.
+            if e.code == 429:
+                raise
             # The /data cache holds a snapshot of the bot's module sources. A
             # bot deploy between our boots makes that snapshot stale (observed:
             # a settings.js change left every call UNAUTHORIZED). One refresh
@@ -259,6 +289,11 @@ def _mgr_post(module: str, args: dict) -> dict:
 # the once-per-login actions in endpoints/igpublish_cred and the
 # administrative destination registry in endpoints/igpublish_dests.
 _IGPUBLISH_MODULES = {
+    # The POLL: the worker's every-tick call. Its own endpoint, because it is
+    # the ONLY call that runs 320 times a day — every byte of its closure is
+    # metered 320 times.
+    "poll": "endpoints/igpublish_poll",
+    "status": "endpoints/igpublish_poll",
     "consume_credential": "endpoints/igpublish_cred",
     "cred_state": "endpoints/igpublish_cred",
     "login_done": "endpoints/igpublish_cred",
@@ -669,8 +704,24 @@ def one_tick() -> int:
     # when something can actually run this cycle.
     actionable = [d for d in due_list
                   if str(d.get("destId") or "default") not in cooling]
+    # The BACKEND decides what is actionable (the scheduling contract): the
+    # `due` list carries only jobs that may run NOW. A blocked job — waiting
+    # for a caption, a render, a cooldown, a config fix — is not in it, so it
+    # cannot be claimed. The BUSY flag therefore follows REAL work, not the
+    # queue size: a 50-post blocked queue costs one poll per idle interval,
+    # not one claim per post per 20 s.
     _BUSY = bool(actionable or st.get("probeRequested")
                  or (st.get("credential") or {}).get("job"))
+    # The traffic circuit breaker: the host's daily allowance is nearly spent.
+    # Nothing heavy runs (no probe, no download, no upload); the jobs stay
+    # queued and resume after the confirmed quota reset. The wait is the
+    # breaker's own (an hour), NOT the busy cadence: polling every 20 s while
+    # every poll can only be refused is itself a traffic drain.
+    if st.get("trafficBlocked"):
+        log.warning("[tick] traffic breaker closed: %s — deferring",
+                    str(st.get("trafficReason") or "")[:120])
+        _traffic_wait[0] = max(int(st.get("trafficRetryAfterS") or 0), 300)
+        return 0
     # The autonomous pipeline: only when the bot reports pending work.
     try:
         tick_auto(bool(st.get("autoNeeded")))
@@ -1534,9 +1585,28 @@ def main() -> int:
     while not stop["f"]:
         try:
             n = one_tick()
-            log.info("[igrunner] tick done: %d confirmed, next poll in %ss", n, BUSY_S if _BUSY else LOOP_S)
+            # A tick that WORKED clears the platform-throttle backoff: the
+            # limit is per window, so a recovered window must not keep the
+            # worker sleeping for minutes.
+            _throttle[0] = 0
+            # The traffic breaker's wait wins over the busy/idle cadence.
+            wait_now = _traffic_wait[0] or (BUSY_S if _BUSY else LOOP_S)
+            if _traffic_wait[0]:
+                _traffic_wait[0] = 0
+            log.info("[igrunner] tick done: %d confirmed, next poll in %ss", n, wait_now)
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace")[:200]
+            if e.code == 429:
+                # The PLATFORM's rate limit. Honor its Retry-After, and keep a
+                # PERSISTENT, conservative backoff: a fixed 30 s sleep just
+                # produced another 429 every 30 s (41 of them in 34 minutes).
+                wait = _throttle_wait(e, body)
+                log.warning("[igrunner] HTTP 429: %s — backing off %ds", body[:120], wait)
+                for _ in range(wait):
+                    if stop["f"]:
+                        break
+                    time.sleep(1)
+                continue
             log.warning("[igrunner] HTTP %s: %s — backing off 30s", e.code, body)
             time.sleep(30)
             continue
@@ -1546,7 +1616,9 @@ def main() -> int:
         # work (a due post, a probe request, a Mini App handoff). The handoff
         # TTL is 300 s, so without the busy path a submission landing just
         # after a poll would sit a full idle interval before login starts.
-        wait_s = BUSY_S if _BUSY else LOOP_S
+        # The traffic breaker's wait (an hour) overrides both: polling every
+        # 20 s while every poll can only be refused is itself a drain.
+        wait_s = max(wait_now, _traffic_wait[0])
         for _ in range(wait_s):
             if stop["f"]:
                 break
