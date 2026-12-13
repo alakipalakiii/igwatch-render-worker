@@ -152,10 +152,13 @@ def test_the_traffic_breaker_idles_the_worker(igr, monkeypatch):
 
 # ── 4) the platform 429 backoff is persistent and conservative ─────────────
 
-def test_the_throttle_backoff_grows_and_resets(igr, monkeypatch):
+def test_the_throttle_backoff_grows_and_resets(igr, monkeypatch, tmp_path):
     """A 429 must not be retried immediately, and the wait must GROW — a
     fixed 30 s sleep just produced another 429 every 30 s."""
     import urllib.error
+    # The ladder position is PERSISTED, so every test starts from a clean
+    # state file (otherwise one test's rungs leak into the next).
+    monkeypatch.setattr(igr, "_THROTTLE_STATE_FILE", tmp_path / "throttle.json")
     igr._throttle[0] = 0
     body = '{"ok":false,"error_code":429,"parameters":{"retry_after":9}}'
     waits = []
@@ -164,8 +167,15 @@ def test_the_throttle_backoff_grows_and_resets(igr, monkeypatch):
             urllib.error.HTTPError("u", 429, "x", {}, None), body))
     assert waits == [30, 60, 120, 300], waits
     assert waits == sorted(waits), "the backoff must never shrink"
-    # A success resets it.
+    # The ladder position is PERSISTED, so it cannot be reset by clearing the
+    # in-memory index — only a SUCCESSFUL tick clears it (and the state file).
     igr._throttle[0] = 0
+    assert igr._throttle_wait(
+        urllib.error.HTTPError("u", 429, "x", {}, None), body) == 600, \
+        "the persisted rung keeps the ladder going after a restart"
+    # A successful tick clears both.
+    igr._throttle[0] = 0
+    igr._throttle_state_save(0)
     assert igr._throttle_wait(
         urllib.error.HTTPError("u", 429, "x", {}, None), body) == 30
 
@@ -194,3 +204,38 @@ def test_a_429_does_not_trigger_the_module_refresh(igr, monkeypatch):
     with pytest.raises(urllib.error.HTTPError):
         igr.mgr_run("endpoints/igpublish", {"action": "poll"})
     assert refreshed == [], "a 429 must not trigger a module-source refresh"
+
+
+# ── 5) the throttle ladder SURVIVES a restart ─────────────────────────────
+
+def test_the_throttle_ladder_survives_a_restart(igr, monkeypatch, tmp_path):
+    """A worker that restarts during a 429 storm must NOT start again at the
+    tight 30 s rung — that is the loop this replaces."""
+    import urllib.error
+    state = tmp_path / "throttle.json"
+    monkeypatch.setattr(igr, "_THROTTLE_STATE_FILE", state)
+    igr._throttle[0] = 0
+    body = '{"error_code":429,"parameters":{"retry_after":9}}'
+    igr._throttle_wait(urllib.error.HTTPError("u", 429, "x", {}, None), body)
+    igr._throttle_wait(urllib.error.HTTPError("u", 429, "x", {}, None), body)
+    assert state.exists(), "the ladder position is persisted"
+    # A fresh process (the module-level state is what a restart resets).
+    igr._throttle[0] = 0
+    resumed = igr._throttle_state_load()
+    assert resumed == 2, f"the restart must resume at rung 2, got {resumed}"
+    # And the resumed wait is the CONSERVATIVE one, not 30 s.
+    w = igr._throttle_wait(urllib.error.HTTPError("u", 429, "x", {}, None), body)
+    assert w >= 120, f"the resumed wait must be conservative, got {w}s"
+
+
+def test_a_successful_tick_clears_the_persisted_ladder(igr, monkeypatch, tmp_path):
+    """A recovered window must clear the state, so the NEXT process starts
+    clean (the limit is per window)."""
+    state = tmp_path / "throttle.json"
+    monkeypatch.setattr(igr, "_THROTTLE_STATE_FILE", state)
+    igr._throttle[0] = 3
+    igr._throttle_state_save(3)
+    assert igr._throttle_state_load() == 3
+    igr._throttle[0] = 0
+    igr._throttle_state_save(0)
+    assert igr._throttle_state_load() == 0, "the cleared state is persisted too"

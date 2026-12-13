@@ -219,8 +219,35 @@ def _closure(module: str) -> dict:
 # worker when it polls too fast. A fixed sleep just produced another 429
 # every cycle; this is a PERSISTENT, conservative backoff: it grows with each
 # consecutive refusal and resets the moment a tick succeeds.
+#
+# PERSISTENT across a restart: the ladder index lives in /data, because a
+# worker that restarts during a 429 storm and starts again at 30 s is exactly
+# the tight-retry loop this replaces. /data survives a redeploy.
 _THROTTLE_LADDER_S = [30, 60, 120, 300, 600]
 _throttle = [0]          # index into the ladder
+_THROTTLE_STATE_FILE = Path("/data/igwatch/throttle_state.json") \
+    if Path("/data").exists() else _HERE / ".throttle_state.json"
+
+
+def _throttle_state_load() -> int:
+    """The ladder index a PREVIOUS process reached (0 when there is none)."""
+    try:
+        if _THROTTLE_STATE_FILE.exists():
+            raw = json.loads(_THROTTLE_STATE_FILE.read_text())
+            return max(0, min(int(raw.get('index') or 0), len(_THROTTLE_LADDER_S) - 1))
+    except Exception:
+        pass
+    return 0
+
+
+def _throttle_state_save(index: int) -> None:
+    try:
+        _THROTTLE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _THROTTLE_STATE_FILE.write_text(json.dumps({"index": int(index)}))
+    except Exception:
+        pass
+
+
 # The traffic breaker's wait: how long the worker must not poll again. Set by
 # the poll reply when the host's daily allowance is nearly spent.
 _traffic_wait = [0]
@@ -228,14 +255,20 @@ _traffic_wait = [0]
 
 def _throttle_wait(e: Exception, body: str = "") -> int:
     """How long to wait after a platform 429: the server's Retry-After when it
-    gave one, else the next rung of the conservative ladder."""
+    gave one, else the next rung of the conservative ladder.
+
+    The rung comes from the PERSISTED state when the in-memory one is behind
+    it: a process that restarted during a 429 storm must continue the ladder,
+    not start it over."""
     seconds = 0
     m = re.search(r'"retry_after"\s*:\s*(\d+)', body or "")
     if m:
         seconds = int(m.group(1))
-    idx = min(_throttle[0], len(_THROTTLE_LADDER_S) - 1)
+    idx = max(_throttle[0], _throttle_state_load())
+    idx = min(idx, len(_THROTTLE_LADDER_S) - 1)
     ladder = _THROTTLE_LADDER_S[idx]
     _throttle[0] = min(idx + 1, len(_THROTTLE_LADDER_S) - 1)
+    _throttle_state_save(_throttle[0])
     # The server's own instruction wins when it is LONGER; a short one is
     # raised to the ladder, because a 1 s retry is what caused the flood.
     return max(seconds, ladder)
@@ -1541,6 +1574,12 @@ def main() -> int:
     signal.signal(signal.SIGINT, _stop)
 
     ensure_session_key()
+    # A previous process may have been throttled by the platform. Its ladder
+    # position is PERSISTED, so a restart does not restart the tight retry.
+    _throttle[0] = _throttle_state_load()
+    if _throttle[0]:
+        log.warning("[igrunner] resuming the platform-throttle ladder at rung %d (%ds)",
+                    _throttle[0], _THROTTLE_LADDER_S[_throttle[0]])
     log.info("[igrunner] starting: jar=%s key=%s loop=%ss",
              JAR, "present" if KEY else "(unset)", LOOP_S)
     missing = [n for n, v in [("TG_MGR_TOKEN", MGR_TOKEN), ("IG_TOKEN", IG_TOKEN),
@@ -1587,8 +1626,11 @@ def main() -> int:
             n = one_tick()
             # A tick that WORKED clears the platform-throttle backoff: the
             # limit is per window, so a recovered window must not keep the
-            # worker sleeping for minutes.
-            _throttle[0] = 0
+            # worker sleeping for minutes — and the persisted state goes too,
+            # so the NEXT process starts clean.
+            if _throttle[0]:
+                _throttle[0] = 0
+                _throttle_state_save(0)
             # The traffic breaker's wait wins over the busy/idle cadence.
             wait_now = _traffic_wait[0] or (BUSY_S if _BUSY else LOOP_S)
             if _traffic_wait[0]:
