@@ -266,6 +266,12 @@ _IGPUBLISH_MODULES = {
     "set_pubkey": "endpoints/igpublish_cred",
     "destinations": "endpoints/igpublish_dests",
     "destConnected": "endpoints/igpublish_dests",
+    # The OUTCOME path: once per publication, not once per tick, so it lives
+    # outside the poll's hot closure (the Free plan meters those bytes).
+    "report": "endpoints/igpublish_report",
+    "restrict": "endpoints/igpublish_report",
+    "clearCooldown": "endpoints/igpublish_report",
+    "clearHold": "endpoints/igpublish_report",
 }
 
 
@@ -388,13 +394,18 @@ def probe_session(dest_id: str = "default") -> dict:
     return {
         "ok": rep.ran and not rep.checkpoint and not rep.error,
         "checkpoint": rep.checkpoint,
+        # Instagram restricted the account itself: the DESTINATION rests; the
+        # probe is not retried and no queued post is consumed.
+        "restricted": bool(getattr(rep, "restricted", False)),
+        "retryAfterMs": int(getattr(rep, "retry_after_s", 0) or 0) * 1000,
         "error": rep.error,
         "username": rep.instagram_username,
     }
 
 # --- one publish ----------------------------------------------------------
 def publish_one(post: dict, mode: str, as_reel: bool,
-                approval_token: str | None = None, dest_id: str = "default") -> dict:
+                approval_token: str | None = None, dest_id: str = "default",
+                session_probed: bool = False) -> dict:
     """Claim → download → gated Reel upload → report. Never re-runs a post
     that already has a confirmed / publish_unknown / checkpoint intent —
     the bot's claimIntent enforces that; we forward the block.
@@ -402,6 +413,10 @@ def publish_one(post: dict, mode: str, as_reel: bool,
     `approval_token` is the owner's one-shot confirmation for this exact post
     and file. The bot burns it inside `claim`, so a replayed tick cannot
     publish twice; a claim refused for a stale token is reported, never forced.
+
+    `session_probed=True` means the caller (`_run_due`) ALREADY probed this
+    destination in this cycle. Re-probing here would make the probe count grow
+    with the queue length again — the exact bug this parameter closes.
     """
     if str(_IGPUB.parent) not in sys.path:
         sys.path.insert(0, str(_IGPUB.parent))
@@ -418,9 +433,20 @@ def publish_one(post: dict, mode: str, as_reel: bool,
     target_jar = jar_for(dest_id)
     # A destination-specific read-only probe runs BEFORE claim, so no owner
     # approval or auto intent is consumed when this account has no usable jar.
-    probe = probe_session(dest_id)
-    if probe.get("checkpoint") or not probe.get("ok"):
-        return {"ok": False, "reason": probe.get("error") or "session unavailable"}
+    # Skipped when the cycle's caller already probed this destination.
+    if not session_probed:
+        probe = probe_session(dest_id)
+        if probe.get("restricted"):
+            try:
+                igpublish("restrict", destId=dest_id,
+                          error=probe.get("error") or "restricted",
+                          retryAfterMs=probe.get("retryAfterMs") or 0)
+            except Exception as e:
+                log.warning("[tick] restrict report failed: %s", str(e)[:150])
+            return {"ok": False, "restricted": True,
+                    "reason": probe.get("error") or "restricted"}
+        if probe.get("checkpoint") or not probe.get("ok"):
+            return {"ok": False, "reason": probe.get("error") or "session unavailable"}
     claim = igpublish("claim", postId=post["id"], mode=mode, asReel=as_reel,
                       approvalToken=approval_token, destId=dest_id)
     if not claim.get("ok"):
@@ -610,8 +636,14 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
         log.warning("[publish] UNKNOWN post %s: %s (parks, no auto-retry)",
                     post.get("shortcode"), out.error[:200])
         return {"ok": False, "unknown": True, "reason": out.error[:200]}
-    igpublish("report", intentId=intent["id"], state="failed", category="transient",
-              error=out.error[:200])
+    igpublish("report", intentId=intent["id"], state="failed",
+              category="restricted" if out.restricted else "transient",
+              retryAfterMs=out.retry_after_s * 1000 if out.restricted else 0,
+              destId=dest_id, error=out.error[:200])
+    if out.restricted:
+        log.warning("[publish] RESTRICTED post %s: %s — destination rests, "
+                    "the post stays queued", post.get("shortcode"), out.error[:200])
+        return {"ok": False, "restricted": True, "reason": out.error[:200]}
     return {"ok": False, "reason": out.error[:200]}
 
 # --- the loop --------------------------------------------------------------
@@ -631,7 +663,14 @@ def one_tick() -> int:
         log.warning("[tick] poll call failed: %s", st)
         return 0
     due_list = st.get("due") or []
-    _BUSY = bool(due_list or st.get("probeRequested") or (st.get("credential") or {}).get("job"))
+    cooling = set(str(x) for x in (st.get("cooling") or []))
+    # A destination under Instagram's cooldown is NOT actionable: its posts stay
+    # queued in the bot, but re-polling fast would only cost traffic. Busy only
+    # when something can actually run this cycle.
+    actionable = [d for d in due_list
+                  if str(d.get("destId") or "default") not in cooling]
+    _BUSY = bool(actionable or st.get("probeRequested")
+                 or (st.get("credential") or {}).get("job"))
     # The autonomous pipeline: only when the bot reports pending work.
     try:
         tick_auto(bool(st.get("autoNeeded")))
@@ -671,36 +710,57 @@ def one_tick() -> int:
         # authorization. The poll's due list carries only what the bot has
         # already gated, so with the master off we take exactly the entries
         # carrying an approval token and nothing else. Never flip the switch.
-        one = [d for d in due_list if d.get("approvalToken")]
+        one = [d for d in actionable if d.get("approvalToken")]
         if not one:
             return 0
         log.info("[tick] master off — %d one-shot approval(s)", len(one))
         return _run_due(one)
-    if not due_list:
-        return 0   # nothing due (auto off or no scheduled time reached)
-    return _run_due(due_list)
+    if not actionable:
+        return 0   # nothing due (auto off, no schedule reached, or all cooling)
+    return _run_due(actionable)
 
 
 def _run_due(due: list) -> int:
-    """Probe and publish each destination independently; checkpoint stops its lane."""
+    """Group the due posts by destination and probe each destination at most
+    ONCE per cycle. A destination Instagram is restricting, or whose session
+    is not usable, is skipped whole — its queued posts stay queued.
+
+    The probe count is therefore bounded by the number of DESTINATIONS, never
+    by the queue length: 1 post and 50 posts cost exactly the same probes."""
     confirmed = 0
+    by_dest: dict = {}
     for d in due:
-        dest_id = str(d.get("destId") or "default")
+        by_dest.setdefault(str(d.get("destId") or "default"), []).append(d)
+    for dest_id, items in by_dest.items():
         probe = probe_session(dest_id)
+        if probe.get("restricted"):
+            # Instagram's own temporary limit. One persistent cooldown for the
+            # destination, one notice — never one probe (or one notice) per post.
+            try:
+                igpublish("restrict", destId=dest_id,
+                          error=probe.get("error") or "restricted",
+                          retryAfterMs=probe.get("retryAfterMs") or 0)
+            except Exception as e:
+                log.warning("[tick] restrict report failed: %s", str(e)[:150])
+            log.warning("[tick] destination %s restricted by Instagram — "
+                        "%d post(s) wait for the cooldown", dest_id, len(items))
+            continue
         if probe.get("checkpoint") or not probe.get("ok"):
             log.error("[tick] destination %s probe failed/checkpoint — hold: %s",
                       dest_id, probe.get("error") or "session unavailable")
             continue
-        log.info("[tick] publishing due post %s (%s, mode=%s, destination=%s)",
-                 d["postId"], d.get("shortcode"), d.get("mode"), dest_id)
-        r = publish_one({"id": d["postId"], "shortcode": d.get("shortcode"),
-                         "transformedFileId": d.get("fileId") or d.get("transformedFileId"),
-                         "thumbFileId": d.get("thumbFileId"), "sha256": d.get("sha256"),
-                         "mediaType": "video"},
-                       mode=d.get("mode", "auto"), as_reel=d.get("asReel", True),
-                       approval_token=d.get("approvalToken"), dest_id=dest_id)
-        if r.get("ok"):
-            confirmed += 1
+        for d in items:
+            log.info("[tick] publishing due post %s (%s, mode=%s, destination=%s)",
+                     d["postId"], d.get("shortcode"), d.get("mode"), dest_id)
+            r = publish_one({"id": d["postId"], "shortcode": d.get("shortcode"),
+                             "transformedFileId": d.get("fileId") or d.get("transformedFileId"),
+                             "thumbFileId": d.get("thumbFileId"), "sha256": d.get("sha256"),
+                             "mediaType": "video"},
+                           mode=d.get("mode", "auto"), as_reel=d.get("asReel", True),
+                           approval_token=d.get("approvalToken"), dest_id=dest_id,
+                           session_probed=True)
+            if r.get("ok"):
+                confirmed += 1
     return confirmed
 
 # --- credential handoff (Mini App → here) --------------------------------

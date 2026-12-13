@@ -62,10 +62,23 @@ class PublishOutcome:
     confirmed: bool = False
     failed: bool = False
     ambiguous: bool = False
+    restricted: bool = False   # Instagram's own temporary rate limit / block
+    retry_after_s: int = 0     # the provider's instruction, when it gave one
     media_id: Optional[str] = None   # Media.pk — the numeric media id
     code: Optional[str] = None       # Media.code — the Reel shortcode
     caption_text: Optional[str] = None  # what Instagram reports it accepted
     error: str = ""
+
+    @staticmethod
+    def limited(err: str, retry_after_s: int = 0) -> "PublishOutcome":
+        """A temporary account restriction: not this post's fault, not a retry
+        of this post — the DESTINATION rests until Instagram allows it again."""
+        o = PublishOutcome()
+        o.failed = True
+        o.restricted = True
+        o.retry_after_s = retry_after_s
+        o.error = err
+        return o
 
     @staticmethod
     def ok(media_id: str, code: str = "", caption_text: Optional[str] = None) -> "PublishOutcome":
@@ -251,6 +264,35 @@ class DirectInstagramPublisher:
             return _classify_error(exc, configure_started=self._configure_started)
 
 
+def _retry_after_s(exc: Exception) -> int:
+    """The provider's own Retry-After, in seconds (0 when it did not say).
+    instagrapi keeps the response on the exception; a missing or malformed
+    header is simply "no instruction" — the backend then backs off on its own."""
+    resp = getattr(exc, "response", None)
+    try:
+        raw = resp.headers.get("Retry-After") if resp is not None else None
+        if raw is None:
+            return 0
+        return max(0, int(float(str(raw).strip())))
+    except Exception:
+        return 0
+
+
+def _is_restricted(exc: Exception) -> bool:
+    """Instagram's temporary account restriction (not a session problem and not
+    a permanent rejection): FeedbackRequired, PleaseWaitFewMinutes,
+    RateLimitError, or an HTTP 429 that survived the SDK's own handling."""
+    name = type(exc).__name__
+    if name in ("FeedbackRequired", "PleaseWaitFewMinutes", "RateLimitError"):
+        return True
+    resp = getattr(exc, "response", None)
+    if getattr(resp, "status_code", None) == 429:
+        return True
+    low = str(exc).lower()
+    return ("feedback_required" in low or "feedback required" in low
+            or "please wait a few minutes" in low or "temporarily blocked" in low)
+
+
 # ---- error classification --------------------------------------------
 
 def _classify_error(exc: Exception, configure_started: bool = False) -> PublishOutcome:
@@ -272,6 +314,11 @@ def _classify_error(exc: Exception, configure_started: bool = False) -> PublishO
         raise CheckpointRequired(msg[:200])
     if "login" in name.lower() and "required" in name.lower():
         raise CheckpointRequired("session expired — re-login locally, refresh jar")
+    # A temporary restriction is its own lane: the destination rests, the post
+    # is NOT consumed (it must publish once Instagram allows it again). Checked
+    # before the ambiguous patterns, whose messages it also matches.
+    if _is_restricted(exc):
+        return PublishOutcome.limited(f"restricted: {msg[:180]}", _retry_after_s(exc))
     # A definitive rejection before/at configure: the upload may exist as a
     # pending (unconfigured) upload, but no Reel was created. Still safe to
     # call "failed" ONLY for validation errors that never create a media:

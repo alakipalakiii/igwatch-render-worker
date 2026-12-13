@@ -35,6 +35,10 @@ log = logging.getLogger("ig_publisher.probe")
 log.addHandler(logging.NullHandler())  # default: silent; warnings go to stderr
 
 from .session_store import decrypt_jar, load_session
+# The RESTRICTION classification is shared with the publish path so a probe and
+# an upload agree on what "Instagram is temporarily blocking this account"
+# means. No publish code is reachable from here.
+from .publisher import _is_restricted, _retry_after_s
 
 
 @dataclass
@@ -47,6 +51,8 @@ class ProbeReport:
     account_status: Optional[str] = None   # e.g. 'active'
     checkpoint: bool = False
     checkpoint_detail: str = ""
+    restricted: bool = False          # Instagram's temporary rate limit / block
+    retry_after_s: int = 0            # the provider's own instruction, if given
     error: str = ""
     note: str = "read-only probe: no create/publish call was made"
 
@@ -202,6 +208,10 @@ def verify_identity(cl, expected_username: Optional[str] = None,
         if seen_checkpoint is not None:
             return {"ok": False, "checkpoint": True, "username": None, "via": via,
                     "detail": str(seen_checkpoint)[:200]}
+        if last_err is not None and _is_restricted(last_err):
+            return {"ok": False, "checkpoint": False, "restricted": True,
+                    "retry_after_s": _retry_after_s(last_err), "username": None,
+                    "via": via, "detail": str(last_err)[:200]}
         msg = (f"{type(last_err).__name__}: {last_err}"[:200]) if last_err else "none"
         return {"ok": False, "checkpoint": False, "username": None, "via": None,
                 "detail": f"no identity answer — {msg}"}
@@ -267,6 +277,11 @@ def run_probe(
                          "Complete it manually on the owner's phone, then refresh "
                          "the jar; this probe never bypasses a challenge.")
             return rep
+        if v.get("restricted"):
+            rep.restricted = True
+            rep.retry_after_s = int(v.get("retry_after_s") or 0)
+            rep.error = f"restricted: {str(v.get('detail') or '')[:180]}"
+            return rep
         rep.error = str(v.get("detail") or "identity not verified")
         return rep
     rep.instagram_username = v.get("username") or uname
@@ -298,7 +313,7 @@ def _jar_env() -> str:
 
 
 def _classify(exc: Exception, rep: ProbeReport) -> None:
-    """Map an instagrapi exception to checkpoint / error. No retries."""
+    """Map an instagrapi exception to checkpoint / restricted / error. No retries."""
     msg = str(exc)
     if _is_checkpoint(exc):
         rep.checkpoint = True
@@ -306,6 +321,11 @@ def _classify(exc: Exception, rep: ProbeReport) -> None:
         rep.error = ("Instagram raised a checkpoint/challenge — stopping. "
                      "Complete it manually on the owner's phone, then refresh "
                      "the jar; this probe never bypasses a challenge.")
+        return
+    if _is_restricted(exc):
+        rep.restricted = True
+        rep.retry_after_s = _retry_after_s(exc)
+        rep.error = f"restricted: {msg[:180]}"
         return
     rep.error = f"{type(exc).__name__}: {msg[:200]}"
 
