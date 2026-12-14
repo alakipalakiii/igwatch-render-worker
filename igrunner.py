@@ -81,10 +81,13 @@ def jar_for(dest_id: str | None) -> str:
     safe = re.sub(r"[^a-zA-Z0-9_-]", "", d)[:40] or "default"
     return str(Path(JAR).parent / "sessions" / f"{safe}.enc")
 KEY = os.environ.get("IG_SESSION_KEY", "")
-# 270 s, not 300: the Mini App handoff TTL is 300 s (igconnect TTL_S).
-# An idle 300 s loop races the TTL — a submit landing just after a poll
-# would be expired by the next one and the owner would see nothing happen.
-LOOP_S = int(os.environ.get("IG_LOOP_S", "270"))
+# 280 s, not 300: the Mini App handoff TTL is 300 s (igconnect TTL_S). An idle
+# 300 s loop races the TTL — a submit landing just after a poll would be
+# expired by the next one and the owner would see nothing happen. 280 s keeps a
+# 20 s margin (one busy re-check) AND holds the daily traffic inside the
+# 50 MB budget: the poll closure carries the whole scheduling contract, so
+# every one of its bytes is metered 309 times a day.
+LOOP_S = int(os.environ.get("IG_LOOP_S", "280"))
 # When a tick reports work (due entries, a pending probe, a consumed
 # handoff), poll again quickly instead of waiting the full interval.
 BUSY_S = 20

@@ -1120,6 +1120,15 @@ function probeSource(file) {
 // behind its own confirm. A probe failure is also a refusal (fail-closed):
 // without dimensions we cannot prove the input is vertical.
 const VERTICAL_TOL = 0.06; // ±6% around 0.5625 lets 9:16-ish sources through
+
+// A PERMANENT failure: the input can never become eligible. The horizontal
+// case is the production one (a 1276x718 clip re-downloaded 46 times).
+// These are never retried — the backend parks the post.
+function classifyPermanent(e) {
+  const msg = String((e && e.message) || e || '');
+  return /عمودی ۹:۱۶ نیست|allowNonVertical|ابعاد منبع تشخیص داده نشد/.test(msg);
+}
+
 function assertVertical(probe, recipe) {
   if (recipe && recipe.allowNonVertical) return;
   if (!probe || !probe.w || !probe.h)
@@ -1285,12 +1294,19 @@ async function processJob(job) {
     // normal path) and let the new instance take over.
     const leaseLost = !!currentJob?._leaseLost;
     const ambiguous = !leaseLost && /heartbeat|connection|ECONN|ETIMEDOUT|fetch/i.test(String(e.message || e));
+    // A PERMANENT eligibility failure (the source is horizontal, so the
+    // vertical-only policy rejects it) must never be retried: the production
+    // incident re-downloaded the same 1276x718 clip 46 times because the
+    // missing render looked like "work to do". The class travels with the
+    // report, so the backend can park the post permanently.
+    const permanent = !leaseLost && !ambiguous && classifyPermanent(e);
     try {
       FS.existsSync(src) && FS.unlinkSync(src);
       FS.existsSync(out) && FS.unlinkSync(out);
     } catch {}
-    await ffm('fail', { jobId: job.jobId, error: String(e.message || e).slice(0, 300), ambiguous });
-    console.error(`[fail] ${job.jobId} ${ambiguous ? 'ambiguous' : leaseLost ? 'lease-lost' : 'failed'}: ${e.message}`);
+    await ffm('fail', { jobId: job.jobId, error: String(e.message || e).slice(0, 300), ambiguous,
+      permanent, permanentReason: permanent ? String(e.message || e).slice(0, 300) : null });
+    console.error(`[fail] ${job.jobId} ${ambiguous ? 'ambiguous' : leaseLost ? 'lease-lost' : permanent ? 'permanent' : 'failed'}: ${e.message}`);
   } finally {
     if (currentJob?._hb) clearInterval(currentJob._hb);
     currentJob = null;
