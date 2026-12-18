@@ -337,6 +337,10 @@ _IGPUBLISH_MODULES = {
     "set_pubkey": "endpoints/igpublish_cred",
     "destinations": "endpoints/igpublish_dests",
     "destConnected": "endpoints/igpublish_dests",
+    # The caption runner (the tick cannot generate a caption itself: lib/ai
+    # does not fit its closure, and a self-POST is 401-blocked).
+    "next": "endpoints/igpublish_caption",
+    "done": "endpoints/igpublish_caption",
     # The OUTCOME path: once per publication, not once per tick, so it lives
     # outside the poll's hot closure (the Free plan meters those bytes).
     "report": "endpoints/igpublish_report",
@@ -378,6 +382,57 @@ def tick_auto(needed: bool) -> None:
             log.info("[auto] %s", json.dumps(moved)[:300])
     except Exception as e:
         log.warning("[auto] tick failed: %s", str(e)[:160])
+
+# --- the caption runner --------------------------------------------------
+# The autonomous tick CANNOT generate a caption itself: lib/ai is ~74 KB of
+# closure and the tick is already at the platform's 160 KB ceiling, and a POST
+# back into the app from the isolate is 401-blocked. So the WORKER drives it:
+# it asks endpoints/igpublish_caption for ONE claimable post (the backend owns
+# the one-generation-per-post gate), calls the existing Mini App caption
+# endpoint, and reports the outcome (which stores the caption or starts the
+# persisted backoff).
+_caption_next = [0.0]
+CAPTION_TICK_MIN_S = 300.0
+
+def run_caption_once() -> None:
+    """One bounded caption generation per interval. Never raises."""
+    now = time.time()
+    if now < _caption_next[0]:
+        return
+    _caption_next[0] = now + CAPTION_TICK_MIN_S
+    try:
+        n = igpublish("next", destId="default")
+    except Exception as e:
+        log.warning("[caption] next failed: %s", str(e)[:160])
+        return
+    post = n.get("post") if isinstance(n, dict) else None
+    if not post:
+        return
+    try:
+        pid = int(post.get("postId") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    log.info("[caption] generating for post %s (%s)", pid, post.get("shortcode"))
+    try:
+        r = mgr_run("endpoints/ui_settings", {
+            "action": "aiPrepareCaption", "postId": pid,
+            "sourceId": post.get("sourceId"), "destId": post.get("destId") or "default",
+            "text": post.get("caption") or "",
+        })
+    except Exception as e:
+        igpublish("done", postId=pid, ok=False, category="transient", error=str(e)[:200])
+        log.warning("[caption] generation failed for %s: %s", pid, str(e)[:160])
+        return
+    if r.get("ok"):
+        igpublish("done", postId=pid, ok=True)
+        log.info("[caption] stored for post %s", pid)
+    else:
+        # fallback=hold → the owner must look at it; anything else → backoff.
+        cat = "hold" if r.get("hold") else "transient"
+        igpublish("done", postId=pid, ok=False, category=cat,
+                  error=str(r.get("error") or "unknown")[:200])
+        log.warning("[caption] HELD for post %s: %s", pid, str(r.get("error"))[:140])
+
 
 # --- dependency bootstrap (/data venv, resume-safe) ----------------------
 def ensure_deps(depth: int = 0) -> None:
@@ -768,6 +823,12 @@ def one_tick() -> int:
         tick_auto(bool(st.get("autoNeeded")))
     except Exception as e:
         log.warning("[auto] signal failed: %s", str(e)[:160])
+    # The caption runner: it asks the backend for ONE claimable post and
+    # generates its caption through the Mini App service. Self-throttled.
+    try:
+        run_caption_once()
+    except Exception as e:
+        log.warning("[caption] runner failed: %s", str(e)[:160])
     # The bot's settings row is the only copy of our PUBLIC key. Publish it at
     # boot and re-publish on the first tick that finds it missing (a settings
     # reset, or a boot-time call that raced the endpoint deploy).
