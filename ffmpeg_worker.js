@@ -1121,22 +1121,50 @@ function probeSource(file) {
 // without dimensions we cannot prove the input is vertical.
 const VERTICAL_TOL = 0.06; // ±6% around 0.5625 lets 9:16-ish sources through
 
-// A PERMANENT failure: the input can never become eligible. The horizontal
-// case is the production one (a 1276x718 clip re-downloaded 46 times).
-// These are never retried — the backend parks the post.
+// A PERMANENT failure: the input can never become eligible, whatever the
+// recipe or the run. These are never retried — the backend parks the post.
+//
+// STRUCTURED FIRST: every such refusal carries `code='PERMANENT_*'`, so the
+// classification is a field check, not a guess at prose. The message regex
+// stays as a compatibility net for an OLD worker/backend pair mid-deploy and
+// for throws that predate the codes.
+//
+// Deliberately NOT permanent: network/download/provider failures (those
+// carry no code and match nothing here), a missing duration BEFORE the probe
+// (unreadable source ≠ ineligible source — that stays transient), and
+// anything ambiguous.
+const PERMANENT_MESSAGE_RE = new RegExp([
+  'عمودی ۹:۱۶ نیست',            // horizontal source (vertical-only policy)
+  'allowNonVertical',
+  'ابعاد منبع تشخیص داده نشد',   // unreadable dimensions after a successful probe
+  'بودجهٔ حجم ممکن نیست',        // duration cannot fit the byte ceiling
+].join('|'));
+
 function classifyPermanent(e) {
-  const msg = String((e && e.message) || e || '');
-  return /عمودی ۹:۱۶ نیست|allowNonVertical|ابعاد منبع تشخیص داده نشد/.test(msg);
+  const code = String((e && e.code) || '');
+  if (code.startsWith('PERMANENT_')) return true;
+  if (e && e.permanent === true) return true;
+  return PERMANENT_MESSAGE_RE.test(String((e && e.message) || e || ''));
+}
+
+// A refusal with a stable code. `code` is what the backend parks on.
+function permanentError(code, message) {
+  const e = new Error(message);
+  e.code = code;
+  e.permanent = true;
+  return e;
 }
 
 function assertVertical(probe, recipe) {
   if (recipe && recipe.allowNonVertical) return;
   if (!probe || !probe.w || !probe.h)
-    throw new Error('ابعاد منبع تشخیص داده نشد — برای انتشار عمودی، ویدئو باید قابل خواندن و ۹:۱۶ باشد');
+    throw permanentError('PERMANENT_DIMENSIONS_UNREADABLE',
+      'ابعاد منبع تشخیص داده نشد — برای انتشار عمودی، ویدئو باید قابل خواندن و ۹:۱۶ باشد');
   const ratio = probe.w / probe.h;
   if (Math.abs(ratio - 9 / 16) > VERTICAL_TOL)
-    throw new Error(`منبع ${probe.w}x${probe.h} (نسبت ${ratio.toFixed(3)}) عمودی ۹:۱۶ نیست — `
-      + 'در حالت پیشفرض رد میشود؛ تبدیل فقط با انتخاب صریح مالک («تبدیل به عمودی») انجام میشود');
+    throw permanentError('PERMANENT_NOT_VERTICAL',
+      `منبع ${probe.w}x${probe.h} (نسبت ${ratio.toFixed(3)}) عمودی ۹:۱۶ نیست — `
+      + 'در حالت پیش‌فرض رد می‌شود؛ تبدیل فقط با انتخاب صریح مالک («تبدیل به عمودی») انجام می‌شود');
 }
 
 // Gate 16.3: the durable, first-hand record of the file that was just built.
@@ -1220,9 +1248,16 @@ async function processJob(job) {
     // an over-cap artifact cannot be downloaded by the publisher at all.
     if (!probe || !probe.dur || probe.dur <= 0)
       throw new Error('مدت منبع خوانده نشد — بودجهٔ بایت قابل محاسبه نیست؛ رندر متوقف شد');
+    // The source cap is applied HERE too: the pipeline cannot know a duration
+    // at enqueue, so the probe is the first truthful measurement. Over the
+    // cap is a DETERMINISTIC refusal — it must never retry.
+    if (probe.dur > MAX_SRC_SECS)
+      throw permanentError('PERMANENT_SOURCE_TOO_LONG',
+        `source duration ${probe.dur.toFixed(1)}s exceeds the ${MAX_SRC_SECS}s cap — this source can never render`);
     const budget = planEncode({ durationSec: probe.dur });
     if (!budget.ok)
-      throw new Error(`بودجهٔ حجم ممکن نیست: ${budget.reason} — کیفیت بیصدا پایین آورده نمیشود`);
+      throw permanentError('PERMANENT_SIZE_BUDGET',
+        `budget cannot fit: ${budget.reason} — refusing rather than lowering quality`);
     console.log(`[budget] ${job.jobId} ${budget.reason}`);
     const innerMask = PATH.join(tmp, `${job.jobId}_mask.png`);
     buildMask(geo.innerW, geo.innerH, geo.r, innerMask);
@@ -1305,7 +1340,8 @@ async function processJob(job) {
       FS.existsSync(out) && FS.unlinkSync(out);
     } catch {}
     await ffm('fail', { jobId: job.jobId, error: String(e.message || e).slice(0, 300), ambiguous,
-      permanent, permanentReason: permanent ? String(e.message || e).slice(0, 300) : null });
+      permanent, permanentCode: permanent ? String(e.code || 'PERMANENT_LEGACY') : null,
+      permanentReason: permanent ? String(e.message || e).slice(0, 300) : null });
     console.error(`[fail] ${job.jobId} ${ambiguous ? 'ambiguous' : leaseLost ? 'lease-lost' : permanent ? 'permanent' : 'failed'}: ${e.message}`);
   } finally {
     if (currentJob?._hb) clearInterval(currentJob._hb);
@@ -1544,5 +1580,5 @@ async function main() {
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 // Exported for the offline render-geometry test (test/ffmpeg_geometry.test.mjs).
 // The host runs this file as the entrypoint, so the loop still starts there.
-module.exports = { geometryFor, assertVertical, probeSource, buildMask, buildFilterGraph, OUT_W, OUT_H };
+module.exports = { geometryFor, assertVertical, classifyPermanent, permanentError, probeSource, buildMask, buildFilterGraph, OUT_W, OUT_H };
 if (require.main === module) main();

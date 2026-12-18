@@ -524,8 +524,12 @@ def publish_one(post: dict, mode: str, as_reel: bool,
         log.info("[claim] blocked post %s: %s", post["id"], claim.get("reason"))
         return {"ok": False, "reason": claim.get("reason")}
     intent = claim["intent"]
-    log.info("[claim] intent #%s for post %s (%s, mode=%s)",
-             intent["id"], post["id"], post.get("shortcode"), mode)
+    # The destination lease the backend took at claim time. It is released by
+    # the report — any outcome — so the next cycle can publish.
+    lease_owner = claim.get("leaseOwner") or None
+    log.info("[claim] intent #%s for post %s (%s, mode=%s)%s",
+             intent["id"], post["id"], post.get("shortcode"), mode,
+             " lease" if lease_owner else "")
 
     # The crash before ANY Instagram call must never leave the intent parked as
     # an unknown outcome: this try covers every step up to the first create.
@@ -535,12 +539,12 @@ def publish_one(post: dict, mode: str, as_reel: bool,
         tmp_base.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="igpub_", dir=str(tmp_base)))
     except Exception as e:
-        igpublish("report", intentId=intent["id"], state="failed", category="transient",
+        igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="failed", category="transient",
                   error=f"tmp: {str(e)[:200]}")
         return {"ok": False, "reason": str(e)[:200]}
     try:
         return _publish_in_tmp(post, intent, tmp, mode, as_reel, approval_token,
-                               target_jar, dest_id)
+                               target_jar, dest_id, lease_owner)
     finally:
         # Every outcome — success, failure, exception — removes the temp dir.
         # The 3 GB /data disk is small and a leaked 17 MB Reel adds up.
@@ -549,7 +553,8 @@ def publish_one(post: dict, mode: str, as_reel: bool,
 
 def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
                     as_reel: bool, approval_token: str | None = None,
-                    jar_path: str | None = None, dest_id: str = "default") -> dict:
+                    jar_path: str | None = None, dest_id: str = "default",
+                    lease_owner: str | None = None) -> dict:
     """The body of one publish attempt, inside the temp dir it owns."""
     from ig_publisher import publisher as igp
     from ig_publisher import session_store as ss
@@ -557,7 +562,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
     try:
         download_media(post["transformedFileId"], f)
     except Exception as e:
-        igpublish("report", intentId=intent["id"], state="failed", category="transient",
+        igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="failed", category="transient",
                   error=f"download: {str(e)[:200]}")
         return {"ok": False, "reason": str(e)[:200]}
 
@@ -593,7 +598,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
         else:
             cover_detail = f"{mk.reason}: {mk.detail}"
     if thumb is None:
-        igpublish("report", intentId=intent["id"], state="failed", category="config",
+        igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="failed", category="config",
                   error=f"cover_unavailable: {cover_detail}"[:200])
         log.error("[media] post %s: no usable cover — refusing upload (%s)",
                   post.get("shortcode"), cover_detail)
@@ -608,7 +613,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
     # acceptable.
     expected_sha = (intent.get("sha256") or post.get("sha256") or "").lower()
     if not expected_sha:
-        igpublish("report", intentId=intent["id"], state="failed", category="config",
+        igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="failed", category="config",
                   error="no approved sha256 — refusing to upload unverified bytes")
         log.error("[media] post %s: no approved sha256 — refusing upload",
                   post.get("shortcode"))
@@ -616,7 +621,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
     import hashlib
     got = hashlib.sha256(f.read_bytes()).hexdigest()
     if got != expected_sha:
-        igpublish("report", intentId=intent["id"], state="failed", category="config",
+        igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="failed", category="config",
                   error=f"sha256 mismatch: got {got[:12]}… want {expected_sha[:12]}…")
         log.error("[media] post %s sha256 mismatch — refusing upload",
                   post.get("shortcode"))
@@ -630,7 +635,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
         from ig_publisher.media_pre import pre_check, aspect_note
         chk = pre_check(str(f), as_reel=as_reel)
         if not chk.ok:
-            igpublish("report", intentId=intent["id"], state="failed", category="config",
+            igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="failed", category="config",
                       error=f"media_rejected: {chk.reason} — {chk.detail}"[:200])
             log.warning("[media] post %s rejected: %s — %s",
                         post.get("shortcode"), chk.reason, chk.detail)
@@ -648,7 +653,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
         # downloading. The backend answers — the worker never guesses.
         pre = igpublish("pre_upload", postId=post["id"], destId=dest_id, mode=mode)
         if not pre.get("ok"):
-            igpublish("report", intentId=intent["id"], state="failed", category="config",
+            igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="failed", category="config",
                       error=f"gate: {str(pre.get('reason'))[:180]}")
             return {"ok": False, "reason": f"gate: {pre.get('reason')}"}
         cl = ss.load_session(jar_path or JAR, username=os.environ.get("IG_USERNAME") or None)
@@ -662,14 +667,14 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
         pub = igp.DirectInstagramPublisher(cl, master_switch=True)
         allowed, why = pub.can_publish()
         if not allowed:
-            igpublish("report", intentId=intent["id"], state="failed", category="config",
+            igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="failed", category="config",
                       error=f"gate: {why}")
             return {"ok": False, "reason": f"gate: {why}"}
         out = pub.publish_video(str(f), caption=intent.get("caption") or "",
                                 as_reel=as_reel,
                                 thumbnail_path=str(thumb))
     except igp.CheckpointRequired as e:
-        igpublish("report", intentId=intent["id"], state="checkpoint",
+        igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="checkpoint",
                   error=str(e)[:200])
         return {"ok": False, "checkpoint": True, "reason": str(e)[:200]}
     finally:
@@ -693,7 +698,7 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
             log.error("[publish] post %s CAPTION MISMATCH — approved %d chars, "
                       "accepted %d chars", post.get("shortcode"),
                       len(str(approved_cap)), len(str(accepted)))
-        igpublish("report", intentId=intent["id"], state="confirmed",
+        igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="confirmed",
                   mediaId=out.media_id, permalink=permalink,
                   error=cap_note)
         log.info("[publish] CONFIRMED post %s → %s",
@@ -702,12 +707,12 @@ def _publish_in_tmp(post: dict, intent: dict, tmp: Path, mode: str,
                 "media_id": out.media_id, "permalink": permalink,
                 "caption_match": not cap_note}
     if out.ambiguous:
-        igpublish("report", intentId=intent["id"], state="publish_unknown",
+        igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="publish_unknown",
                   error=out.error[:200])
         log.warning("[publish] UNKNOWN post %s: %s (parks, no auto-retry)",
                     post.get("shortcode"), out.error[:200])
         return {"ok": False, "unknown": True, "reason": out.error[:200]}
-    igpublish("report", intentId=intent["id"], state="failed",
+    igpublish("report", intentId=intent["id"], leaseOwner=lease_owner, state="failed",
               category="restricted" if out.restricted else "transient",
               retryAfterMs=out.retry_after_s * 1000 if out.restricted else 0,
               destId=dest_id, error=out.error[:200])
