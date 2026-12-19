@@ -152,7 +152,7 @@ def _mgr_sources(refresh: bool = False) -> dict:
             cached = json.loads(cache_file.read_text())
             mods = cached.get("modules") if isinstance(cached, dict) and "modules" in cached else cached
             if mods:
-                _sources_cache = mods
+                _sources_cache = {k: str(v).replace("\r\n", "\n") for k, v in mods.items()}
                 _sources_revision = cached.get("revision") if isinstance(cached, dict) else None
                 log.warning("[mgr] manage/get failed (%s) — using the cached snapshot of revision %s",
                             str(e)[:120], _sources_revision)
@@ -165,10 +165,13 @@ def _mgr_sources(refresh: bool = False) -> dict:
     _sources_revision = result.get("revision")
     # Send the WHOLE canonical set. The platform resolves a module's imports
     # from `sources` by name, so a missing one is MODULE_NOT_FOUND.
-    if isinstance(mods, dict):
-        _sources_cache = mods
-    else:
-        _sources_cache = {m.get("name"): m for m in mods if isinstance(m, dict)}
+    if not isinstance(mods, dict):
+        mods = {m.get("name"): m for m in mods if isinstance(m, dict)}
+    # The manage API serves what was pushed, and tgcloud stores CRLF: the same
+    # code costs 1 extra byte per line. The platform resolves source TEXT, so
+    # normalise once here. It also makes every closure measurement here equal
+    # the local (LF) one (measured: worker_tick 160616 → 157529 at rev 416).
+    _sources_cache = {k: str(v).replace("\r\n", "\n") for k, v in mods.items()}
     if _sources_cache:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         try:
