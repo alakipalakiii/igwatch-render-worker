@@ -350,9 +350,26 @@ _IGPUBLISH_MODULES = {
 }
 
 
+# The worker protocol this build speaks. The backend refuses claimable work to
+# an older one (and says so in the poll reply), so a half-deployed pair never
+# publishes with mismatched expectations. 2 = the caption runner (next/done).
+WORKER_PROTOCOL = 2
+# What the last poll said the BACKEND speaks (0 = not yet observed: allow; an
+# older backend that answers without a `protocol` field sets -1 → skip).
+_backend_protocol = [0]
+
+
 def igpublish(action: str, **body) -> dict:
     module = _IGPUBLISH_MODULES.get(action, "endpoints/igpublish")
-    return mgr_run(module, {"token": IG_TOKEN, "action": action, **body})
+    r = mgr_run(module, {"token": IG_TOKEN, "action": action,
+                         "workerProtocol": WORKER_PROTOCOL, **body})
+    if action == "poll" and isinstance(r, dict):
+        # An old backend answers the poll WITHOUT `protocol`: it does not know
+        # next/done, so the caption runner must skip. A reply that failed for
+        # another reason leaves the last observation alone.
+        if "protocol" in r:
+            _backend_protocol[0] = int(r.get("protocol") or 0) or -1
+    return r
 
 
 # The autonomous pipeline lives behind a DIFFERENT, heavier module closure
@@ -396,6 +413,10 @@ CAPTION_TICK_MIN_S = 300.0
 
 def run_caption_once() -> None:
     """One bounded caption generation per interval. Never raises."""
+    # A backend observed WITHOUT protocol 2 does not know `next`/`done`:
+    # calling them would only produce "unknown action" errors every interval.
+    if _backend_protocol[0] < 0 or (0 < _backend_protocol[0] < 2):
+        return
     now = time.time()
     if now < _caption_next[0]:
         return
@@ -824,11 +845,15 @@ def one_tick() -> int:
     except Exception as e:
         log.warning("[auto] signal failed: %s", str(e)[:160])
     # The caption runner: it asks the backend for ONE claimable post and
-    # generates its caption through the Mini App service. Self-throttled.
-    try:
-        run_caption_once()
-    except Exception as e:
-        log.warning("[caption] runner failed: %s", str(e)[:160])
+    # generates its caption through the Mini App service. Self-throttled, and
+    # only when the poll says there IS work: `autoNeeded` covers a rendered
+    # post with no caption, so an idle system does not pay a manage/run every
+    # interval for a guaranteed "nothing eligible".
+    if st.get("autoNeeded"):
+        try:
+            run_caption_once()
+        except Exception as e:
+            log.warning("[caption] runner failed: %s", str(e)[:160])
     # The bot's settings row is the only copy of our PUBLIC key. Publish it at
     # boot and re-publish on the first tick that finds it missing (a settings
     # reset, or a boot-time call that raced the endpoint deploy).
