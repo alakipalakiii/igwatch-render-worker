@@ -170,6 +170,11 @@ _IMPORT_RE = re.compile(r"""from\s+['"](\.[^'"]+)['"]""")
 # bound means a closure that somehow grew back to that size is a loud error
 # instead of a silent drain. Measured closures are ~68 KB (igpublish).
 MAX_SOURCES_BYTES = 160_000
+# The caption generator calls ui_settings (aiPrepareCaption), whose closure
+# is ~276 KB (it carries lib/ai.js) — the ONE call that legitimately exceeds
+# the 160 KB poll ceiling. It runs at most once per caption job (self-
+# throttled, only when a claimable post exists), never on the poll.
+_SOURCES_LIMIT_OVERRIDE = {"endpoints/ui_settings": 320_000}
 
 
 def _closure(module: str) -> dict:
@@ -207,9 +212,10 @@ def _closure(module: str) -> dict:
                             "the platform will report MODULE_NOT_FOUND", m, dep)
     got = {k: allmods[k] for k in seen}
     n = len(json.dumps(got).encode())
-    if n > MAX_SOURCES_BYTES:
+    limit = _SOURCES_LIMIT_OVERRIDE.get(module, MAX_SOURCES_BYTES)
+    if n > limit:
         raise RuntimeError(
-            f"[mgr] closure of {module} is {n} B (max {MAX_SOURCES_BYTES}) — "
+            f"[mgr] closure of {module} is {n} B (max {limit}) — "
             f"{len(got)} modules; refusing to send it")
     if not _closure_logged:
         log.info("[mgr] sources payload: %d/%d modules, %d B (whole set %d B)",
