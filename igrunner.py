@@ -350,9 +350,10 @@ _IGPUBLISH_MODULES = {
 }
 
 
-# The worker protocol this build speaks. The backend refuses claimable work to
-# an older one (and says so in the poll reply), so a half-deployed pair never
-# publishes with mismatched expectations. 2 = the caption runner (next/done).
+# The worker protocol this build speaks: 2 = the caption runner (next/done).
+# Announced on every call; the backend answers its own version in the poll.
+# A base worker (no version) stays compatible; a NEWER unknown protocol is
+# the only one the backend refuses claimable work to.
 WORKER_PROTOCOL = 2
 # What the last poll said the BACKEND speaks (0 = not yet observed: allow; an
 # older backend that answers without a `protocol` field sets -1 → skip).
