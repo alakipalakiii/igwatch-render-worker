@@ -123,35 +123,48 @@ _IGPUB = _HERE / "ig_publisher"
 
 # --- manage/run helper (mirrors ffmpeg_worker.js ffmViaManage) -----------
 _sources_cache: dict | None = None
+_sources_revision = None
 _cred_pub_ok = False
 _closure_logged = False
 
 def _mgr_sources(refresh: bool = False) -> dict:
-    """Fetch the bot's canonical module sources via manage/get once, cache
-    them in memory (and /data across redeploys). `sources` must include
-    every transitive import of the module being run — an empty list makes
-    the platform look up a cached module that is not stored there."""
-    global _sources_cache
-    # v2: the cached file from before this fix holds a stale hand-picked subset;
-    # a new name invalidates it on redeploy without any migration code.
+    """The bot's canonical module sources via manage/get, once per PROCESS
+    (cached in memory; the /data copy is a FALLBACK for a manage/get outage).
+
+    Revision-aware by construction: every process reads the CURRENT set, so a
+    bot deploy can never be served from a snapshot taken before it (that
+    staleness is what made a closure exceed its guard, or a call UNAUTHORIZED,
+    with no way to refresh). The cache file records the revision it was taken
+    at, so a fallback use is at least identifiable in the log."""
+    global _sources_cache, _sources_revision
+    if _sources_cache is not None and not refresh:
+        return _sources_cache
     cache_file = Path("/data/igwatch/mgr_sources_v2.json") if Path("/data").exists() else _HERE / ".mgr_sources_v2.json"
-    if not refresh and _sources_cache is None and cache_file.exists():
+    try:
+        req = urllib.request.Request(
+            f"{MGR_BASE}/manage/get",
+            headers={"authorization": f"Bearer {MGR_TOKEN}"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            env = json.loads(r.read().decode() or "{}")
+    except Exception as e:
+        # Outage fallback: the last snapshot, clearly marked as possibly stale.
         try:
-            _sources_cache = json.loads(cache_file.read_text())
-            if _sources_cache:
+            cached = json.loads(cache_file.read_text())
+            mods = cached.get("modules") if isinstance(cached, dict) and "modules" in cached else cached
+            if mods:
+                _sources_cache = mods
+                _sources_revision = cached.get("revision") if isinstance(cached, dict) else None
+                log.warning("[mgr] manage/get failed (%s) — using the cached snapshot of revision %s",
+                            str(e)[:120], _sources_revision)
                 return _sources_cache
         except Exception:
             pass
-    req = urllib.request.Request(
-        f"{MGR_BASE}/manage/get",
-        headers={"authorization": f"Bearer {MGR_TOKEN}"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        env = json.loads(r.read().decode() or "{}")
-    mods = (env.get("result") or {}).get("canonical_modules") or {}
+        raise
+    result = env.get("result") or {}
+    mods = result.get("canonical_modules") or {}
+    _sources_revision = result.get("revision")
     # Send the WHOLE canonical set. The platform resolves a module's imports
-    # from `sources` by name, so a missing one is MODULE_NOT_FOUND — and the
-    # closure is not stable across bot deploys (a new lib/* import broke the
-    # hand-picked list twice). The set is ~350K of source, fetched once.
+    # from `sources` by name, so a missing one is MODULE_NOT_FOUND.
     if isinstance(mods, dict):
         _sources_cache = mods
     else:
@@ -159,9 +172,10 @@ def _mgr_sources(refresh: bool = False) -> dict:
     if _sources_cache:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         try:
-            cache_file.write_text(json.dumps(_sources_cache))
+            cache_file.write_text(json.dumps({"revision": _sources_revision, "modules": _sources_cache}))
         except Exception:
             pass
+    log.info("[mgr] canonical set at revision %s: %d modules", _sources_revision, len(_sources_cache))
     return _sources_cache
 
 _IMPORT_RE = re.compile(r"""from\s+['"](\.[^'"]+)['"]""")
@@ -177,7 +191,7 @@ MAX_SOURCES_BYTES = 160_000
 _SOURCES_LIMIT_OVERRIDE = {"endpoints/ui_settings": 320_000}
 
 
-def _closure(module: str) -> dict:
+def _closure(module: str, _retry: bool = True) -> dict:
     """The module's transitive closure over relative imports, taken from the
     canonical set. The whole set (~366 KB of JSON) was posted on EVERY
     manage/run: 1440 calls a day (status + due, every 120 s) = ~528 MB/day,
@@ -214,8 +228,16 @@ def _closure(module: str) -> dict:
     n = len(json.dumps(got).encode())
     limit = _SOURCES_LIMIT_OVERRIDE.get(module, MAX_SOURCES_BYTES)
     if n > limit:
+        # The /data snapshot can lag the bot's revision (a deploy grew a
+        # module). Refreshing ONCE and re-measuring is the only way out: the
+        # old code raised here, before any refresh, forever.
+        if _retry:
+            log.warning("[mgr] closure of %s is %d B (max %d) at revision %s — refreshing the snapshot once",
+                        module, n, limit, _sources_revision)
+            _mgr_sources(refresh=True)
+            return _closure(module, _retry=False)
         raise RuntimeError(
-            f"[mgr] closure of {module} is {n} B (max {limit}) — "
+            f"[mgr] closure of {module} is {n} B (max {limit}) at revision {_sources_revision} — "
             f"{len(got)} modules; refusing to send it")
     if not _closure_logged:
         log.info("[mgr] sources payload: %d/%d modules, %d B (whole set %d B)",
