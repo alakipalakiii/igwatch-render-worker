@@ -371,6 +371,7 @@ _IGPUBLISH_MODULES = {
     # The caption runner (the tick cannot generate a caption itself: lib/ai
     # does not fit its closure, and a self-POST is 401-blocked).
     "next": "endpoints/igpublish_caption",
+    "generate": "endpoints/igpublish_caption",
     "done": "endpoints/igpublish_caption",
     # The OUTCOME path: once per publication, not once per tick, so it lives
     # outside the poll's hot closure (the Free plan meters those bytes).
