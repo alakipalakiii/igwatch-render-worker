@@ -467,11 +467,12 @@ def run_caption_once() -> None:
         pid = 0
     log.info("[caption] generating for post %s (%s)", pid, post.get("shortcode"))
     try:
-        r = mgr_run("endpoints/ui_settings", {
-            "action": "aiPrepareCaption", "postId": pid,
-            "sourceId": post.get("sourceId"), "destId": post.get("destId") or "default",
-            "text": post.get("caption") or "",
-        })
+        # The narrow worker route: igpublish_caption runs the AI and persists
+        # the prepared row. ui_settings stays owner-only (initData).
+        r = igpublish("generate", postId=pid,
+                      sourceId=post.get("sourceId"),
+                      destId=post.get("destId") or "default",
+                      caption=post.get("caption") or "")
     except Exception as e:
         igpublish("done", postId=pid, ok=False, category="transient", error=str(e)[:200])
         log.warning("[caption] generation failed for %s: %s", pid, str(e)[:160])
