@@ -256,6 +256,39 @@ function ffmpegPath() {
   return 'ffmpeg';
 }
 
+// --- watermark font bootstrap -------------------------------------------------
+// drawtext needs a font file. The host image may have none, so a small OFL
+// Vazirmatn TTF (supports Persian + Latin) is downloaded once into the cache
+// directory — the same directory the ffmpeg binary lives in (survives on
+// /data). No paid service; ~120 KB.
+const WM_FONT_URL = 'https://github.com/rastikerdar/vazirmatn/raw/v33.003/fonts/ttf/Vazirmatn-Regular.ttf';
+const WM_FONT_DIR = PATH.join(FFMPEG_CACHE_DIR, 'fonts');
+const WM_FONT_PATH = PATH.join(WM_FONT_DIR, 'Vazirmatn-Regular.ttf');
+let wmFontPromise = null;
+function wmFontCached() { try { return FS.existsSync(WM_FONT_PATH) && FS.statSync(WM_FONT_PATH).size > 10000; } catch { return false; } }
+async function ensureWmFont() {
+  if (wmFontCached()) return WM_FONT_PATH;
+  if (wmFontPromise) return wmFontPromise;
+  wmFontPromise = (async () => {
+    try {
+      FS.mkdirSync(WM_FONT_DIR, { recursive: true });
+      const res = await fetch(WM_FONT_URL, { signal: AbortSignal.timeout(60_000) });
+      if (!res.ok) throw new Error(`font HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 10000) throw new Error('font response too small');
+      const part = WM_FONT_PATH + '.part';
+      FS.writeFileSync(part, buf);
+      FS.renameSync(part, WM_FONT_PATH);
+      console.log(`[wm] font cached at ${WM_FONT_PATH} (${buf.length} B)`);
+      return WM_FONT_PATH;
+    } catch (e) {
+      console.error(`[wm] font bootstrap failed: ${e.message}`);
+      return null;
+    } finally { wmFontPromise = null; }
+  })();
+  return wmFontPromise;
+}
+
 // --- idle backoff + gateway 429 handling ------------------------------------
 // The manage-API request budget is SHARED app-wide (forensic audit 2026-11-01):
 // this worker's idle loop and any tgcloud CLI call draw from the same pool.
@@ -974,7 +1007,7 @@ async function uploadToChats(job, localPath, filename) {
 // `force_original_aspect_ratio=decrease` scales the source so it fits wholly
 // inside the window, then `pad` centers it on the (already rounded) black
 // window. A horizontal source is therefore letterboxed, not stretched.
-function buildFilterGraph({ innerW: IW, innerH: IH, x, y, bg = '#000000' }) {
+function buildFilterGraph({ innerW: IW, innerH: IH, x, y, bg = '#000000' }, wm = null) {
   // The mask PNG is RGBA (alpha holds the rounded-rect shape). `format=gray`
   // DROPS the alpha channel and reads all-white luma → NO corner rounding at
   // all (pixel-verified 2026-11-03: bottom corners fully square). The alpha
@@ -988,23 +1021,77 @@ function buildFilterGraph({ innerW: IW, innerH: IH, x, y, bg = '#000000' }) {
   // main input, so dropping it silently re-timed every render to 25 fps
   // (ffprobe-verified 2026-11-13). Keep it.
   const color = String(bg).replace('#', '0x');
-  return [
+  const base = [
     `[0:v]scale=${IW}:${IH}:force_original_aspect_ratio=decrease:flags=fast_bilinear,` +
       `pad=${IW}:${IH}:(ow-iw)/2:(oh-ih)/2:color=${color}[vs]`,
     `[1:v]format=yuva420p,extractplanes=a[mask]`,
     `[vs][mask]alphamerge[va]`,
     `color=c=${color}:s=${OUT_W}x${OUT_H}:r=30[bg]`,
-    `[bg][va]overlay=${x}:${y},format=yuv420p[o]`,
-  ].join(';');
+  ];
+  if (!wm) {
+    return [...base, `[bg][va]overlay=${x}:${y},format=yuv420p[o]`].join(';');
+  }
+  // Watermark: applied AFTER the vertical framing (the rounded inner window is
+  // composed) and BEFORE the final encode. Static for the whole video; the
+  // centre position is clamped to the canvas so it is never clipped. Coordinates
+  // are the NORMALIZED centre (0–1) of the watermark on the 1080×1920 canvas.
+  const CX = Math.round(Math.max(0, Math.min(1, wm.cx)) * OUT_W);
+  const CY = Math.round(Math.max(0, Math.min(1, wm.cy)) * OUT_H);
+  const alpha = Math.max(0, Math.min(1, wm.opacity / 100));
+  const out = [...base, `[bg][va]overlay=${x}:${y},format=yuv420p[base]`];
+  if (wm.kind === 'logo') {
+    const widthPx = Math.max(8, Math.round((OUT_W * Math.max(1, Math.min(100, wm.sizePct))) / 100));
+    out.push(
+      `[2:v]scale=${widthPx}:-2,format=rgba,colorchannelmixer=aa=${alpha}[wm]`,
+      `[base][wm]overlay=x='max(0,min(${CX}-overlay_w/2,${OUT_W}-overlay_w))':` +
+        `y='max(0,min(${CY}-overlay_h/2,${OUT_H}-overlay_h))',format=yuv420p[o]`,
+    );
+  } else {
+    // drawtext: a textfile avoids all escaping of the @handle text. fontsize is
+    // capped so the estimated glyph width cannot exceed the canvas (no clipping).
+    const textLen = Math.max(1, String(wm.text || '').length);
+    let fontsize = Math.round((OUT_W * Math.max(1, Math.min(100, wm.sizePct))) / 100);
+    fontsize = Math.max(12, Math.min(fontsize, Math.floor((OUT_W * 0.94) / (0.58 * textLen))));
+    out.push(
+      `[base]drawtext=fontfile='${wm.fontPath}':textfile='${wm.textPath}':` +
+        `fontcolor=white@${alpha.toFixed(2)}:fontsize=${fontsize}:` +
+        `x='max(0,min(${CX}-text_w/2,${OUT_W}-text_w))':` +
+        `y='max(0,min(${CY}-text_h/2,${OUT_H}-text_h))'[o]`,
+    );
+  }
+  return out.join(';');
 }
 
-function runFfmpegAsync(src, mask, out, geo, budget) {
+// The watermark the recipe asks for, or null (off / invalid). The recipe is the
+// job SNAPSHOT — the values rendered are exactly the ones saved at claim time.
+function wmSpec(recipe) {
+  const r = recipe && typeof recipe === 'object' ? recipe : {};
+  if (r.wmOn !== true) return null;
+  const cx = Number(r.wmX), cy = Number(r.wmY);
+  const sizePct = Number(r.wmSize), op = Number(r.wmOpacity);
+  const spec = {
+    cx: Number.isFinite(cx) ? cx : 0.5,
+    cy: Number.isFinite(cy) ? cy : 0.5,
+    sizePct: Number.isFinite(sizePct) && sizePct > 0 ? sizePct : 15,
+    opacity: Number.isFinite(op) ? op : 100,
+  };
+  if (r.wmType === 'logo') {
+    if (!r.wmLogoFileId) return null;
+    return { ...spec, kind: 'logo', logoFileId: String(r.wmLogoFileId) };
+  }
+  const text = String(r.wmText || '').trim();
+  if (!text) return null;
+  return { ...spec, kind: 'text', text: text.slice(0, 31) };
+}
+
+function runFfmpegAsync(src, mask, out, geo, budget, wm = null) {
   const t0 = Date.now();
-  const filter = buildFilterGraph(geo);
+  const filter = buildFilterGraph(geo, wm);
   const args = [
     '-v', 'error', '-y',
     '-threads', '1',
     '-i', src, '-i', mask,
+    ...(wm && wm.kind === 'logo' ? ['-i', wm.logoPath] : []),
     '-filter_complex', filter,
     '-map', '[o]', '-map', '0:a', '-map', '0:s?',
     '-c:v', 'libx264', '-preset', 'ultrafast',
@@ -1022,7 +1109,10 @@ function runFfmpegAsync(src, mask, out, geo, budget) {
     '-shortest', out,
   ];
   return new Promise((resolve, reject) => {
-    const child = CP.spawn(ffmpegPath(), args, { stdio: 'pipe' });
+    // cwd = tmp so a filter can name the font/text by basename (an absolute
+    // Windows path has a `:` that the filtergraph parser reads as an option
+    // separator). All media paths are absolute args, unaffected by cwd.
+    const child = CP.spawn(ffmpegPath(), args, { stdio: 'pipe', cwd: OS.tmpdir() });
     let aborted = false;
     const watcher = setInterval(() => {
       if (currentJob?._leaseLost && !aborted) {
@@ -1212,6 +1302,12 @@ function describeOutput(out, sizeBytes, srcProbe, outProbe, geo, recipe) {
       bg: geo.bg || '#000000',
       keepAudio: r.keepAudio !== false,
       logo: !!r.logoPublicId, text: !!r.textOn,
+      watermark: r.wmOn === true ? {
+        type: r.wmType === 'logo' ? 'logo' : 'text',
+        x: r.wmX ?? 0.5, y: r.wmY ?? 0.5,
+        sizePct: r.wmSize ?? 15, opacity: r.wmOpacity ?? 100,
+        text: r.wmType === 'logo' ? null : (r.wmText || null),
+      } : null,
     },
     source: srcProbe ? { width: srcProbe.w, height: srcProbe.h, durationSec: srcProbe.dur } : null,
     renderedAt: Math.floor(Date.now() / 1000),
@@ -1261,11 +1357,45 @@ async function processJob(job) {
     console.log(`[budget] ${job.jobId} ${budget.reason}`);
     const innerMask = PATH.join(tmp, `${job.jobId}_mask.png`);
     buildMask(geo.innerW, geo.innerH, geo.r, innerMask);
+    // Watermark (owner's saved settings, snapshotted in this job's recipe). A
+    // text watermark needs the font + a text file; a logo watermark is fetched
+    // from the archive/owner chat by its file_id and probed for dimensions.
+    let wm = wmSpec(recipe);
+    const wmTmp = [];
+    if (wm) {
+      if (wm.kind === 'text') {
+        const font = await ensureWmFont();
+        if (!font) {
+          console.warn(`[wm] ${job.jobId}: font unavailable — rendering WITHOUT the text watermark`);
+          wm = null;
+        } else {
+          // The filter references the font/text by BASENAME and ffmpeg runs with
+          // cwd = tmp: a Windows drive colon (`C:`) is an option separator in a
+          // filtergraph string, so an absolute path would break drawtext.
+          const fontTmp = PATH.join(tmp, `${job.jobId}_font.ttf`);
+          FS.copyFileSync(font, fontTmp);
+          const textPath = PATH.join(tmp, `${job.jobId}_wm.txt`);
+          FS.writeFileSync(textPath, wm.text, 'utf8');
+          wm = { ...wm, fontPath: PATH.basename(fontTmp), textPath: PATH.basename(textPath) };
+          wmTmp.push(fontTmp, textPath);
+        }
+      } else {
+        const logoPath = PATH.join(tmp, `${job.jobId}_wm_${wm.logoFileId.slice(-8)}.png`);
+        try {
+          await downloadSource(wm.logoFileId, logoPath, job.jobId);
+          wm = { ...wm, logoPath };
+          wmTmp.push(logoPath);
+        } catch (e) {
+          console.warn(`[wm] ${job.jobId}: logo download failed (${String(e.message || e).slice(0, 120)}) — rendering WITHOUT the logo`);
+          wm = null;
+        }
+      }
+    }
     // 3) render (rounded corners via the real alpha mask, aspect preserved).
     // The child process is spawned so we can abort it if the heartbeat flags a
     // lease loss: a superseded instance must not finish+upload a job a newer
     // instance already owns (two completes racing on one row).
-    let renderMs = await runFfmpegAsync(src, innerMask, out, geo, budget);
+    let renderMs = await runFfmpegAsync(src, innerMask, out, geo, budget, wm);
     // Size is a hard post-condition, so an overshoot gets ONE corrective pass
     // at a lower bitrate rather than shipping an artifact nobody can download.
     let stat = FS.statSync(out);
@@ -1279,10 +1409,11 @@ async function processJob(job) {
           + 'زیر حد قابلقبول میبرد — رندر متوقف شد، هیچ فایلی آپلود نشد');
       console.log(`[budget] ${job.jobId} overshoot ${stat.size} B > ${budget.maxBytes} B → re-encoding at ${bps2} bps`);
       renderMs += await runFfmpegAsync(src, innerMask, out, geo,
-        { videoBps: bps2, audioBps: budget.audioBps });
+        { videoBps: bps2, audioBps: budget.audioBps }, wm);
       stat = FS.statSync(out);
     }
     try { FS.unlinkSync(innerMask); } catch {}
+    for (const f of wmTmp) try { FS.unlinkSync(f); } catch {}
     if (currentJob?._leaseLost) {
       // A later worker instance re-claimed this job while we rendered. Bail
       // out before the stale complete/fail lands on top of the new owner's
@@ -1580,5 +1711,5 @@ async function main() {
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 // Exported for the offline render-geometry test (test/ffmpeg_geometry.test.mjs).
 // The host runs this file as the entrypoint, so the loop still starts there.
-module.exports = { geometryFor, assertVertical, classifyPermanent, permanentError, probeSource, buildMask, buildFilterGraph, OUT_W, OUT_H };
+module.exports = { geometryFor, assertVertical, classifyPermanent, permanentError, probeSource, buildMask, buildFilterGraph, wmSpec, OUT_W, OUT_H };
 if (require.main === module) main();
