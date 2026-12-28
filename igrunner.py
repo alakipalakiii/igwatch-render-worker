@@ -568,6 +568,22 @@ def _phase_archive(job: dict) -> bool:
         _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
                                              "lease": lease, "error": f"download: {str(e)[:120]}"})
         return False
+    # Instagram URLs are signed and expire (403/404/410): ask the backend for a
+    # fresh URL (post-embed) and retry ONCE — the same rule lib/pipeline used.
+    if status in (403, 404, 410):
+        try:
+            ref = _pipe_post("endpoints/worker_pipe", {"action": "refreshUrl", "postId": post_id})
+        except Exception:
+            ref = {}
+        new_url = (ref or {}).get("mediaUrl")
+        if new_url and new_url != url:
+            url = new_url
+            try:
+                data, status = _http_get(url)
+            except Exception as e:
+                _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
+                                                     "lease": lease, "error": f"download: {str(e)[:120]}"})
+                return False
     if status != 200 or not data:
         _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
                                              "lease": lease, "error": f"download HTTP {status}"})
@@ -768,6 +784,8 @@ def run_phases_once() -> int:
     return did
 
 
+# --- dependency bootstrap (/data venv, resume-safe) ----------------------
+def ensure_deps(depth: int = 0) -> None:
     """Create /data/igvenv + pip install on first boot; reuse afterwards.
     FadeHost wipes the app dir on every redeploy but NOT /data. The venv
     is the persistent storage home for the python side of the publisher —

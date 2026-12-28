@@ -101,6 +101,32 @@ def test_archive_no_url_fails(igr, monkeypatch):
     assert calls[-1].get("action") == "archiveFailed"
 
 
+def test_archive_expired_url_refreshes_once(igr, monkeypatch):
+    """An expired signed URL (403) asks the backend for a fresh one and retries
+    the download once; the second URL succeeds."""
+    calls = []
+    statuses = iter([(b"", 403), (b"\x00\x00\x00\x18ftypisom" + b"0" * 100, 200)])
+
+    def fake_post(module, args):
+        calls.append(args)
+        if args.get("action") == "refreshUrl":
+            return {"ok": True, "mediaUrl": "https://cdn/fresh.mp4"}
+        return {"ok": True}
+
+    monkeypatch.setattr(igr, "_pipe_post", fake_post)
+    monkeypatch.setattr(igr, "_http_get", lambda url, timeout=120: next(statuses))
+    monkeypatch.setattr(igr, "_tg_multipart", lambda *a, **k: {"ok": True, "result": {
+        "message_id": 501, "document": {"file_id": "FID501"}}})
+    job = {"postId": 11, "lease": "L4",
+           "payload": {"mediaUrl": "https://cdn/old.mp4", "shortcode": "SC11", "archiveChat": "-100"}}
+    assert igr._phase_archive(job) is True
+    acts = [c.get("action") for c in calls]
+    assert "refreshUrl" in acts, acts
+    assert "archiveDone" in acts, acts
+    done = [c for c in calls if c.get("action") == "archiveDone"][0]
+    assert done.get("msgId") == 501 and done.get("fileId") == "FID501"
+
+
 def test_run_phases_once_bounded(igr, monkeypatch):
     """discover once, then bounded `next` calls; an idle reply stops the loop."""
     calls = []
