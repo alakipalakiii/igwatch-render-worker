@@ -1001,6 +1001,51 @@ async function uploadToChats(job, localPath, filename) {
   return { outMsgId, outFileId };
 }
 
+// --- the publish card, sent from THIS host ---------------------------------
+// worker_ffm `complete` only PREPARES the card (claim + text + buttons): the
+// platform api.sendVideo costs ~2.6 s and the platform token, so it cannot
+// finish inside the isolate's 3 s wall. Here there is no wall and the real
+// BOT_TOKEN. The outcome goes back through worker_ffm `cardResult`.
+async function sendCardPlan(plan) {
+  const postId = Number(plan.postId);
+  const jobId = String(plan.jobId || '');
+  const claimId = String(plan.claimId || '');
+  if (!postId || !claimId) return;
+  const refusedRe = /Bad Request|Unauthorized|Forbidden|Not Found|chat not found|file is invalid|not modified/i;
+  if (plan.kind === 'edit') {
+    let ok = true, error = '';
+    for (const u of (plan.updates || [])) {
+      try {
+        await botApi('editMessageMedia', {
+          chat_id: Number(u.chatId), message_id: Number(u.messageId),
+          media: { type: 'video', media: plan.videoFileId, caption: plan.text },
+          reply_markup: plan.markup,
+        });
+      } catch (e) { ok = false; error = String(e.message || e).slice(0, 140); break; }
+    }
+    await ffm('cardResult', { postId, jobId, claimId, kind: 'edit', ok, fileId: plan.videoFileId, error });
+    console.log(`[card] ${jobId} edit ${ok ? 'ok' : 'failed: ' + error}`);
+    return;
+  }
+  const messageIds = [];
+  try {
+    for (const chatId of (plan.chatIds || [])) {
+      const sent = await botApi('sendVideo', {
+        chat_id: Number(chatId), video: plan.videoFileId,
+        caption: plan.text, reply_markup: plan.markup,
+      });
+      messageIds.push({ chatId: String(chatId), messageId: Number(sent && sent.message_id) || null });
+    }
+    await ffm('cardResult', { postId, jobId, claimId, ok: true, messageIds, fileId: plan.videoFileId });
+    console.log(`[card] ${jobId} sent to ${messageIds.length} chat(s)`);
+  } catch (e) {
+    const msg = String(e.message || e).slice(0, 140);
+    const refused = messageIds.length === 0 && refusedRe.test(msg);
+    await ffm('cardResult', { postId, jobId, claimId, ok: false, refused, messageIds, error: msg });
+    console.warn(`[card] ${jobId} ${refused ? 'refused' : 'send_unknown'}: ${msg}`);
+  }
+}
+
 // --- the actual render (single FFmpeg process, threads=1, ultrafast) ---------
 // Geometry comes from the owner's recipe (rules 5/6); the fit inside the inner
 // window PRESERVES the source aspect ratio (rule 7: no stretch, no crop):
@@ -1447,11 +1492,18 @@ async function processJob(job) {
     const { outMsgId, outFileId } = await uploadToChats(job, out, `ig_ffm_${job.label || job.jobId}.mp4`);
     // 4) free temp files AFTER successful archive registration (spec §4)
     FS.unlinkSync(src); FS.unlinkSync(out);
-    await ffm('complete', {
+    const comp = await ffm('complete', {
       jobId: job.jobId, outMsgId, outFileId, renderMs,
       peakRamb: Math.round(peak / 1024), // KB
       meta: mediaMeta,
     });
+    // The publish card: the isolate only PREPARES it (the platform api call
+    // does not fit the 3 s wall); this host sends it with its own BOT_TOKEN
+    // and reports the outcome. Failure never fails the finished job.
+    if (comp && comp.card && comp.card.pending) {
+      try { await sendCardPlan(comp.card); }
+      catch (e) { console.warn(`[card] ${job.jobId} send failed: ${String(e.message || e).slice(0, 140)}`); }
+    }
     console.log(`[done] ${job.jobId} renderMs=${renderMs} outMsg=${outMsgId} outFile=${outFileId} peakKB=${Math.round(peak / 1024)}`);
   } catch (e) {
     // Distinguish a crashed-in-flight (ambiguous) from a hard failure.
@@ -1647,6 +1699,12 @@ async function main() {
   // Disabled by IG_RUNNER=off; crashes here never touch the render loop.
   startIgRunner();
   console.log(`[start] worker up, mgr ${MGR_TOKEN ? MGR_BASE : '(no TG_MGR_TOKEN)'}, fhm ${FHM_TOKEN ? 'ok' : '(no FHM_TOKEN)'}, owner ${OWNER_CHAT || '(none)'}, ffmpeg bootstrap in progress`);
+  // Token identity, WITHOUT the secret: which bot this host's BOT_TOKEN is
+  // (id + username only). Startup is a good moment for the one identity check
+  // a mission or an owner can read off the log.
+  if (BOT_TOKEN) botApi('getMe', {}).then((me) => {
+    if (me && me.id) console.log(`[bot] identity id=${me.id} @${me.username || '-'}`);
+  }).catch((e) => console.warn(`[bot] identity check failed: ${String(e.message || e).slice(0, 120)}`));
   // Backoff state lives OUTSIDE the loop: it was declared inside, so every
   // iteration reset it to 30s and the documented 30→300s ramp never happened —
   // an idle worker polled every 30s forever (2880 manage/run calls a day).

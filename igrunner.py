@@ -489,8 +489,285 @@ def run_caption_once() -> None:
         log.warning("[caption] HELD for post %s: %s", pid, str(r.get("error"))[:140])
 
 
-# --- dependency bootstrap (/data venv, resume-safe) ----------------------
-def ensure_deps(depth: int = 0) -> None:
+# --- resumable STAGE pipeline (worker-driven, outside the 3 s isolate) -----
+# The isolate wall timer kills any manage/run at ~3 s (measured 2026-12-23),
+# so discover/detail/download/archive/render/caption can never share one call.
+# The backend keeps the durable per-post state (lib/phases.js); the WORKER
+# runs the slow parts here: Instagram fetch + Telegram upload + AI generation.
+# One phase per call, with its own claim/lease; a crash mid-send parks the
+# stage as `unknown` (never auto-resent). See endpoints/worker_pipe.js.
+_PHASE_NEXT_S = 0.0
+PHASE_TICK_MIN_S = 15.0          # min gap between stage batches (busy re-check 20 s)
+PHASE_MAX_STAGES_PER_BATCH = 3   # bounded: never a long loop on one tick
+PHASE_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+            "Version/17.0 Safari/605.1.15")
+
+
+def _pipe_post(module: str, args: dict) -> dict:
+    """manage/run for a stage endpoint (worker_pipe / worker_discover).
+
+    Its own small closure: the endpoint carries ONLY what its action needs
+    (worker_pipe 113 KB, worker_discover 58 KB), so the per-call payload stays
+    inside the Free plan's traffic budget."""
+    return mgr_run(module, {"token": TICK_TOKEN, **args})
+
+
+def _http_get(url: str, timeout: int = 120) -> tuple[bytes, int]:
+    """GET with the Safari UA the Instagram CDN needs (same rule as
+    lib/downloader.js). Returns (bytes, status). Follows redirects."""
+    req = urllib.request.Request(url, headers={"User-Agent": PHASE_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read(), int(getattr(r, "status", 200) or 200)
+    except urllib.error.HTTPError as e:
+        return b"", int(e.code)
+
+
+def _looks_like_mp4(data: bytes) -> bool:
+    """ftyp box at 4:8 (same test as lib/downloader detectFtyp)."""
+    return len(data) >= 12 and data[4:8] == b"ftyp"
+
+
+def _tg_multipart(method: str, fields: dict, file_field: str, filename: str,
+                  mime: str, data: bytes, timeout: int = 300) -> dict:
+    """Multipart/form-data Bot API call via urllib (no requests dependency)."""
+    boundary = "----igwatchphase" + os.urandom(8).hex()
+    parts = []
+    for k, v in fields.items():
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; "
+        f"filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n".encode())
+    parts.append(data)
+    parts.append(f"\r\n--{boundary}--\r\n".encode())
+    body = b"".join(parts)
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def _phase_archive(job: dict) -> bool:
+    """archive stage: download from Instagram, upload to the archive chat.
+
+    Fails CLOSED on an unknown upload outcome: `archiveBegin` flips the stage
+    to `sending` BEFORE the bytes leave, and an exception/timeout after that
+    reports `archiveUnknown` — the owner checks the channel, nothing resends."""
+    p = job.get("payload") or {}
+    post_id, lease = job["postId"], job["lease"]
+    url = p.get("mediaUrl")
+    if not url:
+        _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
+                                             "lease": lease, "error": "no media url"})
+        return False
+    # 1) download the media (the CDN is reachable from the FadeHost node)
+    try:
+        data, status = _http_get(url)
+    except Exception as e:
+        _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
+                                             "lease": lease, "error": f"download: {str(e)[:120]}"})
+        return False
+    if status != 200 or not data:
+        _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
+                                             "lease": lease, "error": f"download HTTP {status}"})
+        return False
+    if not _looks_like_mp4(data):
+        _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
+                                             "lease": lease, "error": "downloaded bytes are not MP4 (ftyp missing)"})
+        return False
+    if len(data) > 48 * 1024 * 1024:
+        _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
+                                             "lease": lease, "error": f"media {len(data)} B exceeds 48 MB"})
+        return False
+    chat = str(p.get("archiveChat") or "").strip()
+    if not chat:
+        _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
+                                             "lease": lease, "error": "archive chat not configured"})
+        return False
+    # 2) claim the send slot right before the ONLY send
+    try:
+        b = _pipe_post("endpoints/worker_pipe", {"action": "archiveBegin", "postId": post_id, "lease": lease})
+        if not b.get("ok"):
+            log.warning("[phase] archive lease lost for post %s: %s", post_id, b.get("reason"))
+            return False
+    except Exception as e:
+        log.warning("[phase] archiveBegin failed for post %s: %s", post_id, str(e)[:140])
+        return False
+    # 3) send. A KNOWN refusal (HTTP 4xx) is a retryable failure; anything
+    #    after the bytes may have left (timeout/5xx/unknown) is `unknown`.
+    try:
+        out = _tg_multipart("sendDocument", {"chat_id": chat}, "document",
+                            f"ig_{p.get('shortcode') or post_id}.mp4", "video/mp4", data)
+        if out.get("ok"):
+            msg = out.get("result") or {}
+            doc = msg.get("document") or msg.get("video") or msg.get("animation") or {}
+            fid = doc.get("file_id") or None
+            _pipe_post("endpoints/worker_pipe", {"action": "archiveDone", "postId": post_id,
+                                                 "msgId": msg.get("message_id"), "fileId": fid})
+            log.info("[phase] archived post %s msg=%s file=%s", post_id, msg.get("message_id"),
+                     "yes" if fid else "no (reconcile)")
+            return True
+        desc = str(out.get("description") or "send failed")
+        if "Unauthorized" in desc or "Bad Request" in desc or "chat not found" in desc.lower():
+            _pipe_post("endpoints/worker_pipe", {"action": "archiveFailed", "postId": post_id,
+                                                 "lease": lease, "error": desc[:180], "permanent": False})
+        else:
+            _pipe_post("endpoints/worker_pipe", {"action": "archiveUnknown", "postId": post_id,
+                                                 "reason": desc[:180]})
+        log.warning("[phase] archive send failed for post %s: %s", post_id, desc[:140])
+        return False
+    except Exception as e:
+        # The bytes MAY have reached Telegram: never resend automatically.
+        _pipe_post("endpoints/worker_pipe", {"action": "archiveUnknown", "postId": post_id,
+                                             "reason": str(e)[:180]})
+        log.warning("[phase] archive send ambiguous for post %s: %s", post_id, str(e)[:140])
+        return False
+
+
+def _unseal_ai_key(sealed: str) -> str:
+    """Open an AI key sealed by lib/ai.js (AES-GCM under SHA-256 of
+    'igwatch-ai-v1|' + ig_token). The worker holds IG_TOKEN in its env."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    iv_hex, ct_hex = (sealed or "").split(".", 1) if "." in (sealed or "") else ("", "")
+    if not iv_hex or not ct_hex:
+        return ""
+    key = hashlib.sha256(("igwatch-ai-v1|" + (IG_TOKEN or "")).encode()).digest()
+    iv = bytes.fromhex(iv_hex)
+    ct = bytes.fromhex(ct_hex)
+    return AESGCM(key).decrypt(iv, ct, None).decode()
+
+
+def _phase_caption(job: dict) -> bool:
+    """caption stage: generate on THIS host (no 3 s wall), then report.
+
+    The backend owns the policy + the persistent job gate; this runs ONE
+    provider request (bounded attempts, same categories as lib/ai.js)."""
+    post_id, lease = job["postId"], job["lease"]
+    try:
+        prep = _pipe_post("endpoints/worker_pipe", {"action": "captionPrepare", "postId": post_id,
+                                                    "lease": lease, "destId": "default"})
+    except Exception as e:
+        _pipe_post("endpoints/worker_pipe", {"action": "captionDone", "postId": post_id,
+                                             "ok": False, "hold": False,
+                                             "error": f"prepare: {str(e)[:160]}"})
+        return False
+    if not prep.get("ok"):
+        log.info("[phase] caption not prepared for post %s: %s", post_id, prep.get("reason"))
+        return False
+    cfg = prep.get("cfg") or {}
+    messages = prep.get("messages") or []
+    pool = prep.get("pool") or []
+    # Try eligible keys in priority order (same rules as lib/ai.js).
+    now = time.time() * 1000
+    ordered = sorted([k for k in pool if k.get("enabled", True) and k.get("state") != "attention"
+                      and int(k.get("cooldownUntil") or 0) <= now],
+                     key=lambda k: int(k.get("priority") or 0))
+    last_err = "no eligible AI key"
+    for k in ordered[:3]:
+        try:
+            plain = _unseal_ai_key(k.get("sealed") or "")
+        except Exception:
+            plain = ""
+        if not plain:
+            last_err = "key unseal failed"
+            continue
+        r = _ai_chat(cfg, messages, plain)
+        if r.get("ok"):
+            _pipe_post("endpoints/worker_pipe", {"action": "captionDone", "postId": post_id,
+                                                 "ok": True, "caption": r.get("text") or ""})
+            log.info("[phase] caption stored for post %s", post_id)
+            return True
+        last_err = str(r.get("error") or r.get("category") or "AI failed")[:160]
+        if r.get("hold"):
+            break
+    _pipe_post("endpoints/worker_pipe", {"action": "captionDone", "postId": post_id,
+                                         "ok": False, "hold": bool(cfg.get("fallback") == "hold"),
+                                         "error": last_err})
+    log.warning("[phase] caption failed for post %s: %s", post_id, last_err[:140])
+    return False
+
+
+def _ai_chat(cfg: dict, messages: list, key_plain: str) -> dict:
+    """One provider call with a real timeout (urllib follows the plan)."""
+    url = (cfg.get("baseUrl") or "").rstrip("/") + "/chat/completions"
+    budget = max(1536, min(6144, round((float(cfg.get("timeoutMs") or 60000) / 60000) * 3584)))
+    max_tokens = max(int(cfg.get("maxTokens") or 512), int(cfg.get("maxTokens") or 512) + budget)
+    body = json.dumps({
+        "model": cfg.get("model") or "gpt-4o-mini", "messages": messages,
+        "max_tokens": max_tokens, "temperature": cfg.get("temperature"),
+    }).encode()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "content-type": "application/json", "authorization": f"Bearer {key_plain}"})
+    try:
+        with urllib.request.urlopen(req, timeout=float(cfg.get("timeoutMs") or 60000) / 1000 + 10) as r:
+            j = json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            txt = e.read().decode()[:200]
+        except Exception:
+            txt = ""
+        cat = "auth" if e.code in (401, 403) else ("rate" if e.code == 429 else "server")
+        return {"ok": False, "category": cat, "error": f"HTTP {e.code}: {txt}",
+                "hold": cat in ("auth",)}
+    except Exception as e:
+        return {"ok": False, "category": "network", "error": str(e)[:160], "hold": False}
+    msg = ((j.get("choices") or [{}])[0].get("message") or {})
+    text = msg.get("content")
+    if not isinstance(text, str) or not text.strip():
+        return {"ok": False, "category": "empty", "error": "پاسخ خالی بود",
+                "hold": bool(msg.get("reasoning_content"))}
+    return {"ok": True, "text": text.strip()[:2200]}
+
+
+def run_phases_once() -> int:
+    """Drive the stage pipeline ONE bounded batch. Never raises.
+
+    Called from one_tick ONLY when the poll said there is work
+    (autoNeeded / discoverNeeded). One manage/run for `next`; the slow work
+    runs here on the host; each outcome is one small report call."""
+    global _PHASE_NEXT_S
+    now = time.time()
+    if now < _PHASE_NEXT_S:
+        return 0
+    _PHASE_NEXT_S = now + PHASE_TICK_MIN_S
+    did = 0
+    try:
+        # Discovery first: ONE fast feed-only call (its own 58 KB closure).
+        try:
+            d = _pipe_post("endpoints/worker_discover", {})
+            if d.get("sources"):
+                log.info("[phase] discover: %s", json.dumps(d.get("sources"))[:200])
+        except Exception as e:
+            log.warning("[phase] discover failed: %s", str(e)[:140])
+        for _ in range(PHASE_MAX_STAGES_PER_BATCH):
+            job = _pipe_post("endpoints/worker_pipe", {"action": "next"})
+            if not job.get("job"):
+                break
+            j = job["job"]
+            stage = j.get("stage")
+            log.info("[phase] %s post %s (lease %s)", stage, j.get("postId"), (j.get("lease") or "")[:8])
+            if stage == "archive":
+                ok = _phase_archive(j)
+            elif stage == "render":
+                # enqueue the FFmpeg job then wait for the Node worker to land it
+                r = _pipe_post("endpoints/worker_pipe", {"action": "renderBegin", "postId": j["postId"],
+                                                         "lease": j["lease"]})
+                ok = bool(r.get("ok"))
+            elif stage == "caption":
+                ok = _phase_caption(j)
+            else:
+                ok = False
+            did += 1 if ok else 0
+            if not ok:
+                break
+        # Re-check waiting renders (cheap: DB only): a landed render moves on.
+        # (the next `next` call already does this via pickNext)
+    except Exception as e:
+        log.warning("[phase] batch failed: %s", str(e)[:160])
+    return did
+
+
     """Create /data/igvenv + pip install on first boot; reuse afterwards.
     FadeHost wipes the app dir on every redeploy but NOT /data. The venv
     is the persistent storage home for the python side of the publisher —
@@ -873,21 +1150,17 @@ def one_tick() -> int:
                     str(st.get("trafficReason") or "")[:120])
         _traffic_wait[0] = max(int(st.get("trafficRetryAfterS") or 0), 300)
         return 0
-    # The autonomous pipeline: only when the bot reports pending work.
-    try:
-        tick_auto(bool(st.get("autoNeeded")))
-    except Exception as e:
-        log.warning("[auto] signal failed: %s", str(e)[:160])
-    # The caption runner: it asks the backend for ONE claimable post and
-    # generates its caption through the Mini App service. Self-throttled, and
-    # only when the poll says there IS work: `autoNeeded` covers a rendered
-    # post with no caption, so an idle system does not pay a manage/run every
-    # interval for a guaranteed "nothing eligible".
-    if st.get("autoNeeded"):
+    # The autonomous pipeline: resumable stages driven by THIS host, outside
+    # the 3 s isolate wall (worker_discover + worker_pipe). Runs only when the
+    # poll says there is work; a self-throttled bounded batch. The old
+    # one-shot worker_tick is wall-killed at 3 s (measured 2026-12-23) and is
+    # no longer called.
+    if st.get("autoNeeded") or st.get("discoverNeeded"):
         try:
-            run_caption_once()
+            if run_phases_once():
+                _BUSY = True   # work moved → a quick re-check catches the next stage
         except Exception as e:
-            log.warning("[caption] runner failed: %s", str(e)[:160])
+            log.warning("[phase] batch failed: %s", str(e)[:160])
     # The bot's settings row is the only copy of our PUBLIC key. Publish it at
     # boot and re-publish on the first tick that finds it missing (a settings
     # reset, or a boot-time call that raced the endpoint deploy).
