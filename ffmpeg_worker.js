@@ -593,6 +593,43 @@ async function fhm(action, body) {
 // does the igrunner make ONE extra manage/run to endpoints/worker_tick.
 // The Node worker therefore never pays the heavy closure on its own clock.
 
+// Minimal RGBA PNG writer (8-bit, filter 0) — used by buildMask and the
+// editorial shade gradient. Pure JS + zlib, no dependency.
+const PNG_CRC = (() => {
+  const t = [];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+const crc32b = (b) => {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < b.length; i++) c = PNG_CRC[(c ^ b[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+};
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+  const td = Buffer.concat([Buffer.from(type), data]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32b(td));
+  return Buffer.concat([len, td, crc]);
+}
+function writePngRGBA(w, h, raw, dest) {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; ihdr[9] = 6; // 8-bit RGBA
+  const withFilter = Buffer.alloc(h * (1 + w * 4));
+  for (let y = 0; y < h; y++) {
+    withFilter[y * (1 + w * 4)] = 0;
+    raw.copy(withFilter, y * (1 + w * 4) + 1, y * w * 4, (y + 1) * w * 4);
+  }
+  FS.writeFileSync(dest, Buffer.concat([
+    sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', ZLIB.deflateSync(withFilter)), pngChunk('IEND', Buffer.alloc(0)),
+  ]));
+}
+
 // --- the rounded-rect alpha mask, generated per geometry --------------------
 // Gate 16: the inner window and corner radius come from the owner's saved
 // recipe, so the mask is built from (w, h, r) rather than fixed constants.
@@ -613,35 +650,7 @@ function buildMask(w = PW, h = PH, r = R, dest = MASK_PNG) {
       raw[o] = 255; raw[o + 1] = 255; raw[o + 2] = 255; raw[o + 3] = a;
     }
   }
-  const crcTable = [];
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-    crcTable[n] = c >>> 0;
-  }
-  const crc32b = (b) => {
-    let c = 0xFFFFFFFF;
-    for (let i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xFF] ^ (c >>> 8);
-    return (c ^ 0xFFFFFFFF) >>> 0;
-  };
-  const chunk = (type, data) => {
-    const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
-    const td = Buffer.concat([Buffer.from(type), data]);
-    const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32b(td));
-    return Buffer.concat([len, td, crc]);
-  };
-  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8; ihdr[9] = 6; // 8-bit RGBA
-  const withFilter = Buffer.alloc(h * (1 + w * 4));
-  for (let y = 0; y < h; y++) {
-    withFilter[y * (1 + w * 4)] = 0;
-    raw.copy(withFilter, y * (1 + w * 4) + 1, y * w * 4, (y + 1) * w * 4);
-  }
-  FS.writeFileSync(dest, Buffer.concat([
-    sig, chunk('IHDR', ihdr), chunk('IDAT', ZLIB.deflateSync(withFilter)), chunk('IEND', Buffer.alloc(0)),
-  ]));
+  writePngRGBA(w, h, raw, dest);
   console.log(`[mask] wrote ${dest} (${FS.statSync(dest).size} B)`);
 }
 
@@ -1129,6 +1138,317 @@ function wmSpec(recipe) {
   return { ...spec, kind: 'text', text: text.slice(0, 31) };
 }
 
+// --- EDITORIAL STYLE V1 (the owner-approved Stage-3 identity) --------------
+// Full-bleed 1080×1920 source + a top "masthead" card per time window:
+// brand «خانه فیلم» (Vazirmatn Black) + source line (Regular), a crimson
+// square, eyebrow (Medium, signal red), title (Bold) and sub (Regular) on a
+// top shade that fades out. Text is drawn by libass (Persian shaping/shaping
+// direction), the shade is a pure-JS RGBA PNG gradient. The production
+// watermark (owner's Mini App settings) is applied on top, unchanged.
+const ED_FONT_URLS = {
+  'Vazirmatn-Regular.ttf': 'https://github.com/rastikerdar/vazirmatn/raw/v33.003/fonts/ttf/Vazirmatn-Regular.ttf',
+  'Vazirmatn-Medium.ttf': 'https://github.com/rastikerdar/vazirmatn/raw/v33.003/fonts/ttf/Vazirmatn-Medium.ttf',
+  'Vazirmatn-Bold.ttf': 'https://github.com/rastikerdar/vazirmatn/raw/v33.003/fonts/ttf/Vazirmatn-Bold.ttf',
+  'Vazirmatn-Black.ttf': 'https://github.com/rastikerdar/vazirmatn/raw/v33.003/fonts/ttf/Vazirmatn-Black.ttf',
+};
+let edFontsPromise = null;
+function edFontsCached() {
+  for (const f of Object.keys(ED_FONT_URLS)) {
+    try { if (!(FS.existsSync(PATH.join(WM_FONT_DIR, f)) && FS.statSync(PATH.join(WM_FONT_DIR, f)).size > 10000)) return false; }
+    catch { return false; }
+  }
+  return true;
+}
+async function ensureEdFonts() {
+  if (edFontsCached()) return WM_FONT_DIR;
+  if (edFontsPromise) return edFontsPromise;
+  edFontsPromise = (async () => {
+    try {
+      FS.mkdirSync(WM_FONT_DIR, { recursive: true });
+      for (const [name, url] of Object.entries(ED_FONT_URLS)) {
+        const dest = PATH.join(WM_FONT_DIR, name);
+        try { if (FS.existsSync(dest) && FS.statSync(dest).size > 10000) continue; } catch {}
+        const res = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+        if (!res.ok) throw new Error(`${name} HTTP ${res.status}`);
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length < 10000) throw new Error(`${name} too small`);
+        FS.writeFileSync(dest + '.part', buf);
+        FS.renameSync(dest + '.part', dest);
+      }
+      console.log(`[ed] fonts cached at ${WM_FONT_DIR}`);
+      return WM_FONT_DIR;
+    } catch (e) {
+      console.error(`[ed] font bootstrap failed: ${e.message}`);
+      return null;
+    } finally { edFontsPromise = null; }
+  })();
+  return edFontsPromise;
+}
+
+// The editorial recipe snapshot, or null when this job is a normal render.
+function edSpec(recipe) {
+  const r = recipe && typeof recipe === 'object' ? recipe : {};
+  if (r.style !== 'Editorial Style V1') return null;
+  const e = r.editorial && typeof r.editorial === 'object' ? r.editorial : null;
+  if (!e || !Array.isArray(e.cards) || !e.cards.length) return null;
+  const clamp01 = (v, d) => { const n = Number(v); return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : d; };
+  const cards = e.cards.map((c) => ({
+    start: clamp01(c.start, 0), end: c.end == null ? null : clamp01(c.end, 1),
+    eyebrow: String(c.eyebrow || '').trim(), title: String(c.title || '').trim(), sub: String(c.sub || '').trim(),
+  })).filter((c) => c.title || c.eyebrow);
+  if (!cards.length) return null;
+  let segs = (Array.isArray(e.segments) ? e.segments : []).map((s) => ({
+    s: clamp01(s?.s, 0), e: clamp01(s?.e, 1),
+  })).filter((s) => s.e > s.s + 0.005);
+  if (!segs.length) segs = [{ s: 0, e: 1 }];
+  return {
+    contentType: String(e.contentType || 'other'),
+    brand: String(e.brand || 'خانه فیلم').slice(0, 40),
+    source: String(e.source || '').trim().slice(0, 60),
+    cards, segs,
+  };
+}
+
+const assTime = (sec) => {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${x.toFixed(2).padStart(5, '0')}`;
+};
+const assEsc = (t) => String(t).replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\r?\n/g, ' ');
+
+// Vazirmatn advance widths at 100 px, measured from the shipped fonts (prototypes/fonts).
+// Used only to predict how libass wraps each card, so the shade band hugs the text.
+const ED_W_BOLD = {"ا":26,"ب":89,"پ":89,"ت":89,"ث":89,"ج":69,"چ":69,"ح":69,"خ":69,"د":50,"ذ":50,"ر":36,"ز":36,"ژ":36,"س":120,"ش":120,"ص":126,"ض":126,"ط":76,"ظ":76,"ع":63,"غ":63,"ف":89,"ق":71,"ک":90,"گ":90,"ل":66,"م":61,"ن":69,"و":46,"ه":48,"ی":72,"آ":26,"أ":26,"إ":26,"ئ":72,"ء":43,"ة":48,"ؤ":46,"ك":90,"ي":72,"۰":45,"۱":30,"۲":54,"۳":68,"۴":60,"۵":61,"۶":51,"۷":61,"۸":61,"۹":50,"0":57,"1":57,"2":57,"3":57,"4":57,"5":57,"6":57,"7":57,"8":57,"9":57,"a":53,"b":55,"c":52,"d":56,"e":54,"f":36,"g":57,"h":56,"i":26,"j":26,"k":53,"l":26,"m":86,"n":56,"o":56,"p":55,"q":56,"r":36,"s":52,"t":35,"u":56,"v":51,"w":73,"x":51,"y":50,"z":51,"A":67,"B":64,"C":65,"D":64,"E":56,"F":55,"G":68,"H":70,"I":28,"J":55,"K":63,"L":54,"M":87,"N":70,"O":69,"P":64,"Q":69,"R":63,"S":61,"T":62,"U":66,"V":65,"W":88,"X":63,"Y":63,"Z":61," ":25,"«":47,"»":47,":":29,"،":30,"؛":29,".":29,"!":29,"?":50,"@":90,"#":60,"(":35,")":35,"-":48,"/":37,"_":46};
+const ED_W_REG = {"ا":23,"ب":88,"پ":88,"ت":88,"ث":88,"ج":67,"چ":67,"ح":67,"خ":67,"د":48,"ذ":48,"ر":34,"ز":34,"ژ":34,"س":118,"ش":118,"ص":125,"ض":125,"ط":74,"ظ":74,"ع":62,"غ":62,"ف":87,"ق":70,"ک":88,"گ":88,"ل":64,"م":59,"ن":68,"و":45,"ه":47,"ی":71,"آ":23,"أ":23,"إ":24,"ئ":71,"ء":40,"ة":47,"ؤ":45,"ك":88,"ي":71,"۰":43,"۱":29,"۲":53,"۳":66,"۴":57,"۵":59,"۶":49,"۷":59,"۸":59,"۹":49,"0":56,"1":56,"2":56,"3":56,"4":56,"5":56,"6":56,"7":56,"8":56,"9":56,"a":54,"b":57,"c":53,"d":57,"e":54,"f":35,"g":57,"h":56,"i":25,"j":24,"k":51,"l":25,"m":88,"n":56,"o":56,"p":57,"q":58,"r":34,"s":52,"t":34,"u":56,"v":48,"w":75,"x":50,"y":47,"z":49,"A":65,"B":62,"C":65,"D":65,"E":56,"F":55,"G":68,"H":70,"I":27,"J":56,"K":62,"L":53,"M":87,"N":71,"O":69,"P":63,"Q":68,"R":61,"S":59,"T":59,"U":65,"V":64,"W":89,"X":63,"Y":59,"Z":60," ":27,"«":45,"»":45,":":27,"،":28,"؛":27,".":27,"!":27,"?":48,"@":90,"#":62,"(":34,")":35,"-":47,"/":41,"_":47};
+
+function edTextWidth(text, size, table) {
+  let w = 0;
+  for (const ch of String(text || '')) {
+    const u = ch.codePointAt(0);
+    if (u === 0x200C || u === 0x200D) continue; // ZWNJ/ZJW: zero advance
+    w += (table[ch] ?? (u >= 0x600 && u <= 0x6FF ? 60 : 56));
+  }
+  return (w * size) / 100;
+}
+
+// Predict libass's wrap inside the 888 px text column: greedy on spaces,
+// a line never exceeds the column (libass breaks mid-word only for a single
+// overlong word, which we reproduce by splitting that word near the column).
+function edWrapLines(text, size, table, maxW) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  const out = [];
+  let cur = '';
+  for (const w of words) {
+    const tr = cur ? `${cur} ${w}` : w;
+    if (edTextWidth(tr, size, table) <= maxW || !cur) {
+      if (!cur && edTextWidth(w, size, table) > maxW) {
+        // overlong single word: walk chars, break where the line fills
+        let line = '';
+        for (const ch of w) {
+          if (edTextWidth(line + ch, size, table) > maxW && line) { out.push(line); line = ch; }
+          else line += ch;
+        }
+        cur = line;
+      } else cur = tr;
+    } else { out.push(cur); cur = w; }
+  }
+  if (cur) out.push(cur);
+  return out.length ? out : [''];
+}
+
+// Height of a card's text block (for the shade gradient): the same geometry
+// the prototype used (title step 1.42·48, sub step 1.5·28), with lines
+// predicted from the measured glyph widths.
+function edCardBottom(card) {
+  const tl = Math.max(1, edWrapLines(card.title, 48, ED_W_BOLD, 888).length);
+  const sl = card.sub ? Math.max(1, edWrapLines(card.sub, 28, ED_W_REG, 888).length) : 0;
+  const ty = 138 + 25 + 12;
+  const sy = ty + tl * 68 + 4;
+  return sl ? sy + sl * 42 : ty + tl * 68;
+}
+
+// The masthead card ASS: one event per card, right-aligned block starting at
+// MarginV=138, mixed sizes inside one event (eyebrow → title → sub) so the
+// block stacks and wraps within the 888 px column like the Stage-3 layout.
+function buildEditorialAss(ed, outDur) {
+  const lines = [
+    '[Script Info]', 'ScriptType: v4.00+', 'PlayResX: 1080', 'PlayResY: 1920',
+    'WrapStyle: 0', 'ScaledBorderAndShadow: yes', '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    // Alignment 9 = top-right; MarginR 96 → the 888 px text column; shadow 3px.
+    'Style: Card,Vazirmatn,48,&H00F2F7FA,&H00F2F7FA,&H00000000,&H50000000,-1,0,0,0,100,100,0,0,1,0,3,9,96,96,138,1',
+    'Style: Brand,Vazirmatn Black,36,&H00F2F7FA,&H00F2F7FA,&H00000000,&H50000000,0,0,0,0,100,100,0,0,1,0,3,9,96,96,88,1',
+    'Style: Source,Vazirmatn,22,&H00F2F7FA,&H00F2F7FA,&H00000000,&H50000000,0,0,0,0,100,100,0,0,1,0,3,7,96,96,104,1',
+    'Style: Sq,Sans,10,&H003C30E4,&H003C30E4,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1',
+    '', '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ];
+  // Brand (right) + source (left) are constant for the whole video on any card.
+  const firstT0 = Math.min(...ed.cards.map((c) => c.start));
+  const lastT1 = outDur;
+  lines.push(`Dialogue: 1,${assTime(firstT0)},${assTime(lastT1)},Brand,,0,0,0,,{\\an9\\pos(954,88)}${assEsc(ed.brand)}`);
+  if (ed.source) lines.push(`Dialogue: 1,${assTime(firstT0)},${assTime(lastT1)},Source,,0,0,0,,{\\an7\\pos(96,104)}${assEsc(ed.source)}`);
+  // Crimson square next to the brand: (966,98) 18×18 (BGR E4 30 3C = crimson).
+  lines.push(`Dialogue: 1,${assTime(firstT0)},${assTime(lastT1)},Sq,,0,0,0,,{\\an7\\pos(966,98)\\p1}m 0 0 l 18 0 18 18 0 18{\\p0}`);
+  for (const c of ed.cards) {
+    const t0 = c.start * outDur;
+    const t1 = c.end == null ? Math.max(t0 + 0.2, outDur - 0.20) : c.end * outDur;
+    const parts = [];
+    if (c.eyebrow) parts.push(`{\\fs25\\fnVazirmatn Medium\\b0\\c&H7880FF&}${assEsc(c.eyebrow)}`);
+    if (c.title) parts.push(`{\\fs48\\fnVazirmatn\\b1\\c&HF2F7FA&}${assEsc(c.title)}`);
+    if (c.sub) parts.push(`{\\fs28\\fnVazirmatn\\b0\\c&HF2F7FA&}${assEsc(c.sub)}`);
+    if (!parts.length) continue;
+    // \N between the blocks: the block wraps line-by-line within 888 px.
+    lines.push(`Dialogue: 2,${assTime(t0)},${assTime(t1)},Card,,0,0,0,,${parts.join('\\N')}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+// The top shade for a card: flat alpha 160 to bottom-10, then a linear fade
+// over 140 px (the prototype's SHADE_A fade).
+function buildShadePng(bottom, dest) {
+  const h = Math.min(1920, Math.max(40, Math.round(bottom + 140)));
+  const w = OUT_W;
+  const raw = Buffer.alloc(w * h * 4);
+  const flat = bottom - 10;
+  for (let y = 0; y < h; y++) {
+    const a = y <= flat ? 160 : Math.max(0, Math.round(160 * Math.max(0, 1 - (y - flat) / 140)));
+    if (!a) continue;
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      raw[o] = 8; raw[o + 1] = 8; raw[o + 2] = 12; raw[o + 3] = a;
+    }
+  }
+  writePngRGBA(w, h, raw, dest);
+  return h;
+}
+
+// The editorial filter graph + inputs. Returns { args, filter, outDur }.
+// inputs: [0..n-1] source (select path: 1 input; concat path: n inputs),
+// then one shade PNG per card, then (logo watermark only) the logo PNG.
+function buildEditorialJob(ed, srcDur, src, outDurIn, jobId, tmp, wm, fontsDir) {
+  void outDurIn;
+  const segs = ed.segs.map((s) => ({ s: s.s * srcDur, e: s.e * srcDur }))
+    .filter((s) => s.e - s.s > 0.2);
+  if (!segs.length) segs.push({ s: 0, e: srcDur });
+  const outDur = segs.reduce((t, s) => t + (s.e - s.s), 0);
+  const chronological = segs.every((s, i) => i === 0 || (s.s >= segs[i - 1].e - 0.01 && s.s > segs[i - 1].s));
+  const full = segs.length === 1 && segs[0].s <= 0.01 && segs[0].e >= srcDur - 0.05;
+  const inputs = [];
+  let graph = '';
+  let cur = '';
+  let nextIdx = 0;
+  if (chronological) {
+    inputs.push('-threads', '1', '-i', src);
+    nextIdx = 1;
+    if (full) {
+      graph = `[0:v]scale=${OUT_W}:${OUT_H}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${OUT_W}:${OUT_H},format=yuv420p[vc];[0:a]anull[ac]`;
+    } else {
+      const expr = segs.map((s) => `between(t,${s.s.toFixed(3)},${s.e.toFixed(3)})`).join('+');
+      graph = `[0:v]select='${expr}',setpts=N/(30*TB),scale=${OUT_W}:${OUT_H}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${OUT_W}:${OUT_H},format=yuv420p[vc];` +
+        `[0:a]aselect='${expr}',asetpts=N/SR/TB[ac]`;
+    }
+    cur = '[vc]';
+  } else {
+    // Non-chronological re-cut: one decoded segment input per segment, concat.
+    for (const s of segs) {
+      inputs.push('-threads', '1', '-ss', s.s.toFixed(3), '-t', (s.e - s.s).toFixed(3), '-i', src);
+    }
+    nextIdx = segs.length;
+    const vv = segs.map((_, i) => `[${i}:v][${i}:a]`).join('');
+    const aa = '';
+    graph = `${vv}concat=n=${segs.length}:v=1:a=1[vraw][ac];` +
+      `[vraw]scale=${OUT_W}:${OUT_H}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${OUT_W}:${OUT_H},format=yuv420p[vc]`;
+    cur = '[vc]';
+  }
+  // Card shade PNGs (one per card) + the ASS text overlay.
+  const shadeInputs = [];
+  for (let k = 0; k < ed.cards.length; k++) {
+    const c = ed.cards[k];
+    const p = PATH.join(tmp, `${jobId}_shade${k}.png`);
+    buildShadePng(edCardBottom(c), p);
+    shadeInputs.push(p);
+    const t0 = c.start * outDur;
+    const t1 = c.end == null ? Math.max(t0 + 0.2, outDur - 0.20) : c.end * outDur;
+    const next = `[c${k}]`;
+    graph += `;${cur}[${nextIdx}:v]overlay=0:0:enable='between(t,${t0.toFixed(2)},${t1.toFixed(2)})':eof_action=repeat${next}`;
+    cur = next;
+    nextIdx += 1;
+  }
+  for (const p of shadeInputs) inputs.push('-i', p);
+  const assFile = PATH.join(tmp, `${jobId}_cards.ass`);
+  FS.writeFileSync(assFile, buildEditorialAss(ed, outDur), 'utf8');
+  graph += `;${cur}ass=filename='${PATH.basename(assFile)}':fontsdir='${PATH.basename(fontsDir)}'[ed]`;
+  cur = '[ed]';
+  // The owner's production watermark, applied on top like the normal render.
+  let logoIdx = null;
+  if (wm) {
+    const CX = Math.round(Math.max(0, Math.min(1, wm.cx)) * OUT_W);
+    const CY = Math.round(Math.max(0, Math.min(1, wm.cy)) * OUT_H);
+    const alpha = Math.max(0, Math.min(1, wm.opacity / 100));
+    if (wm.kind === 'logo') {
+      logoIdx = nextIdx;
+      inputs.push('-i', wm.logoPath);
+      const widthPx = Math.max(8, Math.round((OUT_W * Math.max(1, Math.min(100, wm.sizePct))) / 100));
+      graph += `;${cur}format=yuv420p[wbase];[${logoIdx}:v]scale=${widthPx}:-2,format=rgba,colorchannelmixer=aa=${alpha}[wm]` +
+        `;[wbase][wm]overlay=x='max(0,min(${CX}-overlay_w/2,${OUT_W}-overlay_w))':y='max(0,min(${CY}-overlay_h/2,${OUT_H}-overlay_h))',format=yuv420p[o]`;
+    } else {
+      const textLen = Math.max(1, String(wm.text || '').length);
+      let fontsize = Math.round((OUT_W * Math.max(1, Math.min(100, wm.sizePct))) / 100);
+      fontsize = Math.max(12, Math.min(fontsize, Math.floor((OUT_W * 0.94) / (0.58 * textLen))));
+      const wmFontFile = PATH.isAbsolute(wm.fontPath) ? PATH.basename(wm.fontPath) : wm.fontPath;
+      graph += `;${cur}format=yuv420p[wbase];[wbase]drawtext=fontfile='${wmFontFile}':textfile='${wm.textPath}':` +
+        `fontcolor=white@${alpha.toFixed(2)}:fontsize=${fontsize}:` +
+        `x='max(0,min(${CX}-text_w/2,${OUT_W}-text_w))':y='max(0,min(${CY}-text_h/2,${OUT_H}-text_h))'[o]`;
+    }
+  } else {
+    graph += `;${cur}format=yuv420p[o]`;
+  }
+  return { inputs, graph, outDur, assFile, shadeInputs };
+}
+
+async function runEditorialAsync(src, ed, out, budget, wm, jobId, tmp, fontsDir) {
+  const t0 = Date.now();
+  // 9:16 sources fill the canvas; other aspect ratios are scaled to cover and
+  // centre-cropped (full-bleed, no bars).
+  const { inputs, graph, assFile, shadeInputs } = buildEditorialJob(ed, ed.__srcDur, src, 0, jobId, tmp, wm, fontsDir);
+  const args = [
+    '-v', 'error', '-y',
+    ...inputs,
+    '-filter_complex', graph,
+    '-map', '[o]', '-map', '[ac]', '-map', '0:s?',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
+    '-x264-params', 'rc-lookahead=0:sync-lookahead=0',
+    '-b:v', String(budget.videoBps),
+    '-maxrate', String(budget.videoBps),
+    '-bufsize', String(budget.videoBps * 2),
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', `${Math.round(budget.audioBps / 1000)}k`,
+    '-c:s', 'mov_text',
+    '-movflags', '+faststart',
+    '-shortest', out,
+  ];
+  return new Promise((resolve, reject) => {
+    const child = CP.spawn(ffmpegPath(), args, { stdio: 'pipe', cwd: tmp });
+    let aborted = false;
+    const watcher = setInterval(() => {
+      if (currentJob?._leaseLost && !aborted) { aborted = true; child.kill('SIGKILL'); }
+    }, 1000);
+    const drain = (stream) => { let s = ''; stream.on('data', (d) => { s += d; }); return () => s; };
+    const getErr = drain(child.stderr);
+    child.on('error', (e) => { clearInterval(watcher); reject(e); });
+    child.on('close', (code) => {
+      clearInterval(watcher);
+      try { FS.unlinkSync(assFile); } catch {}
+      for (const p of shadeInputs) try { FS.unlinkSync(p); } catch {}
+      if (aborted) { reject(new Error('render aborted: lease lost mid-render')); return; }
+      if (code !== 0) { reject(new Error(`ffmpeg exit ${code}: ${getErr().slice(0, 300)}`)); return; }
+      resolve(Date.now() - t0);
+    });
+  });
+}
+
 function runFfmpegAsync(src, mask, out, geo, budget, wm = null) {
   const t0 = Date.now();
   const filter = buildFilterGraph(geo, wm);
@@ -1341,6 +1661,8 @@ function describeOutput(out, sizeBytes, srcProbe, outProbe, geo, recipe) {
     // the edit that produced it, so the hash is never orphaned from a profile
     profile: {
       name: r.name || null,
+      style: r.style || null,
+      editorial: (() => { const e = edSpec(r); return e ? { contentType: e.contentType, cards: e.cards.length, segments: e.segs.length } : null; })(),
       innerWpct: r.innerWpct ?? 80,
       cornerRadius: geo.r,
       innerW: geo.innerW, innerH: geo.innerH,
@@ -1395,13 +1717,27 @@ async function processJob(job) {
     if (probe.dur > MAX_SRC_SECS)
       throw permanentError('PERMANENT_SOURCE_TOO_LONG',
         `source duration ${probe.dur.toFixed(1)}s exceeds the ${MAX_SRC_SECS}s cap — this source can never render`);
-    const budget = planEncode({ durationSec: probe.dur });
-    if (!budget.ok)
-      throw permanentError('PERMANENT_SIZE_BUDGET',
-        `budget cannot fit: ${budget.reason} — refusing rather than lowering quality`);
-    console.log(`[budget] ${job.jobId} ${budget.reason}`);
+    const ed = edSpec(recipe);
+    let budget;
+    if (ed) {
+      // Editorial Style V1: budget the OUTPUT timeline (re-cut duration).
+      const segs = ed.segs.map((s) => ({ s: s.s * probe.dur, e: s.e * probe.dur }))
+        .filter((s) => s.e - s.s > 0.2);
+      const outDur = segs.reduce((t, s) => t + (s.e - s.s), 0) || probe.dur;
+      budget = planEncode({ durationSec: outDur });
+      if (!budget.ok)
+        throw permanentError('PERMANENT_SIZE_BUDGET',
+          `budget cannot fit: ${budget.reason} — refusing rather than lowering quality`);
+      console.log(`[budget] ${job.jobId} ${budget.reason}`);
+    } else {
+      budget = planEncode({ durationSec: probe.dur });
+      if (!budget.ok)
+        throw permanentError('PERMANENT_SIZE_BUDGET',
+          `budget cannot fit: ${budget.reason} — refusing rather than lowering quality`);
+      console.log(`[budget] ${job.jobId} ${budget.reason}`);
+    }
     const innerMask = PATH.join(tmp, `${job.jobId}_mask.png`);
-    buildMask(geo.innerW, geo.innerH, geo.r, innerMask);
+    if (!ed) buildMask(geo.innerW, geo.innerH, geo.r, innerMask);
     // Watermark (owner's saved settings, snapshotted in this job's recipe). A
     // text watermark needs the font + a text file; a logo watermark is fetched
     // from the archive/owner chat by its file_id and probed for dimensions.
@@ -1436,11 +1772,26 @@ async function processJob(job) {
         }
       }
     }
-    // 3) render (rounded corners via the real alpha mask, aspect preserved).
-    // The child process is spawned so we can abort it if the heartbeat flags a
-    // lease loss: a superseded instance must not finish+upload a job a newer
-    // instance already owns (two completes racing on one row).
-    let renderMs = await runFfmpegAsync(src, innerMask, out, geo, budget, wm);
+    // 3) render. Editorial Style V1 (full-bleed + masthead cards via libass)
+    // or the owner's rounded-frame profile. The child process is spawned so we
+    // can abort it if the heartbeat flags a lease loss: a superseded instance
+    // must not finish+upload a job a newer instance already owns (two
+    // completes racing on one row).
+    let renderOnce;
+    if (ed) {
+      const edFonts = await ensureEdFonts();
+      if (!edFonts) throw new Error('editorial fonts unavailable — cannot render the card text');
+      // ASS fontsdir is named by basename with cwd=tmp (Windows colon rule):
+      // copy the four Vazirmatn TTFs into a per-job fonts dir under tmp.
+      const fontsTmp = PATH.join(tmp, `${job.jobId}_edfonts`);
+      FS.mkdirSync(fontsTmp, { recursive: true });
+      for (const f of Object.keys(ED_FONT_URLS)) FS.copyFileSync(PATH.join(edFonts, f), PATH.join(fontsTmp, f));
+      ed.__srcDur = probe.dur;
+      renderOnce = (b) => runEditorialAsync(src, ed, out, b, wm, job.jobId, tmp, fontsTmp);
+    } else {
+      renderOnce = (b) => runFfmpegAsync(src, innerMask, out, geo, b, wm);
+    }
+    let renderMs = await renderOnce(budget);
     // Size is a hard post-condition, so an overshoot gets ONE corrective pass
     // at a lower bitrate rather than shipping an artifact nobody can download.
     let stat = FS.statSync(out);
@@ -1453,11 +1804,11 @@ async function processJob(job) {
         throw new Error(`حجم خروجی ${stat.size} B از سقف ${budget.maxBytes} B گذشت و اصلاح آن کیفیت را `
           + 'زیر حد قابلقبول میبرد — رندر متوقف شد، هیچ فایلی آپلود نشد');
       console.log(`[budget] ${job.jobId} overshoot ${stat.size} B > ${budget.maxBytes} B → re-encoding at ${bps2} bps`);
-      renderMs += await runFfmpegAsync(src, innerMask, out, geo,
-        { videoBps: bps2, audioBps: budget.audioBps }, wm);
+      renderMs += await renderOnce({ videoBps: bps2, audioBps: budget.audioBps });
       stat = FS.statSync(out);
     }
     try { FS.unlinkSync(innerMask); } catch {}
+    if (ed) { try { FS.rmSync(PATH.join(tmp, `${job.jobId}_edfonts`), { recursive: true, force: true }); } catch {} }
     for (const f of wmTmp) try { FS.unlinkSync(f); } catch {}
     if (currentJob?._leaseLost) {
       // A later worker instance re-claimed this job while we rendered. Bail
@@ -1769,5 +2120,5 @@ async function main() {
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 // Exported for the offline render-geometry test (test/ffmpeg_geometry.test.mjs).
 // The host runs this file as the entrypoint, so the loop still starts there.
-module.exports = { geometryFor, assertVertical, classifyPermanent, permanentError, probeSource, buildMask, buildFilterGraph, wmSpec, OUT_W, OUT_H };
+module.exports = { geometryFor, assertVertical, classifyPermanent, permanentError, probeSource, buildMask, buildFilterGraph, wmSpec, edSpec, buildEditorialAss, buildShadePng, buildEditorialJob, edCardBottom, OUT_W, OUT_H };
 if (require.main === module) main();

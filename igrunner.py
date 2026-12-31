@@ -654,6 +654,57 @@ def _unseal_ai_key(sealed: str) -> str:
     return AESGCM(key).decrypt(iv, ct, None).decode()
 
 
+def _phase_render(job: dict) -> bool:
+    """render stage: ensure an editorial plan, then enqueue the FFmpeg job.
+
+    renderBegin answers `needPlan` when no valid Editorial Style V1 plan is
+    stored: this runs ONE pooled AI request (text only, caption in) for the
+    JSON plan, reports it via planDone (the backend validates every string
+    against the caption), then calls renderBegin again with the SAME lease."""
+    post_id, lease = job["postId"], job["lease"]
+    r = _pipe_post("endpoints/worker_pipe", {"action": "renderBegin", "postId": post_id, "lease": lease})
+    if r.get("ok"):
+        return True
+    if not r.get("needPlan"):
+        log.info("[phase] render not queued for post %s: %s", post_id, r.get("reason"))
+        return False
+    cfg = r.get("cfg") or {}
+    messages = r.get("messages") or []
+    pool = r.get("pool") or []
+    now = time.time() * 1000
+    ordered = sorted([k for k in pool if k.get("enabled", True) and k.get("state") != "attention"
+                      and int(k.get("cooldownUntil") or 0) <= now],
+                     key=lambda k: int(k.get("priority") or 0))
+    last_err = "no eligible AI key"
+    for k in ordered[:3]:
+        try:
+            plain = _unseal_ai_key(k.get("sealed") or "")
+        except Exception:
+            plain = ""
+        if not plain:
+            last_err = "key unseal failed"
+            continue
+        rr = _ai_chat(cfg, messages, plain)
+        if rr.get("ok"):
+            d = _pipe_post("endpoints/worker_pipe", {"action": "planDone", "postId": post_id, "lease": lease,
+                                                     "text": rr.get("text") or "", "model": rr.get("model")})
+            if not d.get("ok"):
+                log.warning("[phase] editorial plan refused for post %s: %s", post_id, d.get("error"))
+                return False
+            r2 = _pipe_post("endpoints/worker_pipe", {"action": "renderBegin", "postId": post_id, "lease": lease})
+            if r2.get("ok"):
+                log.info("[phase] editorial plan stored + render queued for post %s", post_id)
+                return True
+            log.info("[phase] render after plan not queued for post %s: %s", post_id, r2.get("reason"))
+            return False
+        last_err = str(rr.get("error") or rr.get("category") or "AI failed")[:160]
+        if rr.get("hold"):
+            break
+    _pipe_post("endpoints/worker_pipe", {"action": "planFailed", "postId": post_id, "lease": lease,
+                                         "error": last_err})
+    log.warning("[phase] editorial plan failed for post %s: %s", post_id, last_err[:140])
+    return False
+
 def _phase_caption(job: dict) -> bool:
     """caption stage: generate on THIS host (no 3 s wall), then report.
 
@@ -691,7 +742,8 @@ def _phase_caption(job: dict) -> bool:
         r = _ai_chat(cfg, messages, plain)
         if r.get("ok"):
             _pipe_post("endpoints/worker_pipe", {"action": "captionDone", "postId": post_id,
-                                                 "ok": True, "caption": r.get("text") or ""})
+                                                 "ok": True, "caption": r.get("text") or "",
+                                                 "rev": cfg.get("rev") or 1, "model": r.get("model")})
             log.info("[phase] caption stored for post %s", post_id)
             return True
         last_err = str(r.get("error") or r.get("category") or "AI failed")[:160]
@@ -733,7 +785,7 @@ def _ai_chat(cfg: dict, messages: list, key_plain: str) -> dict:
     if not isinstance(text, str) or not text.strip():
         return {"ok": False, "category": "empty", "error": "پاسخ خالی بود",
                 "hold": bool(msg.get("reasoning_content"))}
-    return {"ok": True, "text": text.strip()[:2200]}
+    return {"ok": True, "text": text.strip()[:2200], "model": j.get("model") or cfg.get("model")}
 
 
 def run_phases_once() -> int:
@@ -766,10 +818,7 @@ def run_phases_once() -> int:
             if stage == "archive":
                 ok = _phase_archive(j)
             elif stage == "render":
-                # enqueue the FFmpeg job then wait for the Node worker to land it
-                r = _pipe_post("endpoints/worker_pipe", {"action": "renderBegin", "postId": j["postId"],
-                                                         "lease": j["lease"]})
-                ok = bool(r.get("ok"))
+                ok = _phase_render(j)
             elif stage == "caption":
                 ok = _phase_caption(j)
             else:
